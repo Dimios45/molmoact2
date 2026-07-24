@@ -1,0 +1,565 @@
+"""MolmoAct eval launcher with VR (Meta Quest) human-in-the-loop handoff.
+
+Structural fork of ``launch_yaml_eval_molmoact.py`` — reuses its env-building
+and sub-tick interpolation helpers unchanged, and adds a DAgger-style pause /
+teleoperate / resume loop driven by ``vr_teleop_kit``'s ``BiQuestTeleoperator``.
+
+Workflow on the Quest controller:
+
+* Right-**B** pauses the policy — the robot holds its current position.
+* Hold **grip** (either hand) to drive that arm directly via VR teleop/IK.
+* Release grip to freeze in place again.
+* Right-**B** again resumes the policy from wherever the arm ended up (a
+  fresh inference call is issued on the next step; no stale action chunk is
+  replayed).
+
+Requires the bare ``vr-teleop-kit`` package importable in this environment
+(``pip install -e /path/to/vr-teleop-kit``; see ``requirements-vr.txt``) and a
+running ``vr-teleop-relay`` reachable at ``--ws-url``.
+
+CLI::
+
+    python examples/yam/launch_yaml_eval_molmoact_vr.py \
+        --left_config_path examples/yam/configs/yam_left.yaml \
+        --right_config_path examples/yam/configs/yam_right.yaml \
+        --ws-url wss://127.0.0.1:8443/ws \
+        -n 10
+"""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import os
+import time
+from dataclasses import dataclass, field, fields
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import tyro
+from omegaconf import OmegaConf
+
+from eval_utils import (
+    EvalRolloutSaver,
+    LiveCameraView,
+    RolloutOutcome,
+    convert_session_to_lerobot,
+    move_rollout,
+    prompt_instruction,
+    resolve_label,
+)
+from gello_min.env import RobotEnv
+from gello_min.launch_utils import move_to_start_position
+from gello_min.logging_utils import log_collect_demos
+from molmoact_client import MolmoAct, MolmoActLocal
+
+from launch_yaml_eval_molmoact import _build_env, dynamic_smoothing
+
+from vr_teleop_kit.lerobot.bi_quest_teleop import BiQuestTeleoperator, BiQuestTeleoperatorConfig
+from vr_teleop_kit.lerobot.cli import parse_rest_pose_env
+
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+DEVICE = os.environ.get("LEROBOT_TEST_DEVICE", "cuda") if torch.cuda.is_available() else "cpu"
+
+ARM_DOFS = 6
+
+
+# ---------------------------------------------------------------------------
+# atexit parking (same pattern as the base launcher)
+# ---------------------------------------------------------------------------
+
+_env: Optional[RobotEnv] = None
+_bimanual: bool = False
+_left_cfg: Optional[Dict[str, Any]] = None
+_right_cfg: Optional[Dict[str, Any]] = None
+_teleop: Optional[BiQuestTeleoperator] = None
+_cleanup_done: bool = False
+
+
+def _park_robot() -> None:
+    """atexit hook: disconnect the teleop and park the arm(s), regardless of exit path."""
+    global _cleanup_done
+    if _cleanup_done or _env is None:
+        return
+    _cleanup_done = True
+    if _teleop is not None:
+        try:
+            _teleop.disconnect()
+        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+            logger.warning("Teleop disconnect failed: %s", exc)
+    print("Parking robot at start position...")
+    try:
+        if _bimanual:
+            move_to_start_position(_env, True, _left_cfg, _right_cfg)
+        else:
+            move_to_start_position(_env, False, _left_cfg)
+    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+        logger.warning("Parking failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class VrIkOverrides:
+    """Mirrors vr_teleop_kit.lerobot.cli's argparse IK fields as a tyro nested
+    dataclass (argparse's add_ik_cli_args/ik_kwargs_from_args can't be bridged
+    into tyro directly). All None => BiQuestTeleoperatorConfig's own defaults
+    apply untouched."""
+
+    lam: Optional[float] = None
+    lam0: Optional[float] = None
+    w0: Optional[float] = None
+    mu: Optional[float] = None
+    lam_rot: Optional[float] = None
+    lam0_rot: Optional[float] = None
+    w0_rot: Optional[float] = None
+    rot_reach_limit: Optional[float] = None
+    pos_reach_limit: Optional[float] = None
+    rot_err_hold: Optional[float] = None
+    scale_translation: Optional[float] = None
+    scale_rotation: Optional[float] = None
+    pose_filter_alpha: Optional[float] = None
+
+
+def _ik_kwargs(ik: VrIkOverrides) -> Dict[str, float]:
+    """Pluck the IK fields the operator set on the CLI; omit unset (None) so
+    the BiQuestTeleoperatorConfig default applies."""
+    return {f.name: getattr(ik, f.name) for f in fields(ik) if getattr(ik, f.name) is not None}
+
+
+@dataclass
+class Args:
+    left_config_path: str
+    """Path to the left arm configuration YAML file."""
+
+    right_config_path: Optional[str] = None
+    """Path to the right arm configuration YAML file (for bimanual operation)."""
+
+    num_rollouts: Annotated[int, tyro.conf.arg(aliases=("-n",))] = 1
+    """How many rollouts to run in this session."""
+
+    ws_url: str = "ws://127.0.0.1:8443/ws"
+    """WebSocket URL of the vr-teleop-relay (use wss:// if the relay serves TLS)."""
+
+    teleop_freq_hz: float = 100.0
+    """Control loop rate (Hz) while paused/teleoperating. Lower than
+    teleop_bi_yam.py's 200 Hz default since each tick here also does two
+    camera reads (env.get_obs()), unlike a pure-joint teleop loop."""
+
+    connect_timeout_s: float = 5.0
+    """How long to wait for the initial WS handshake in teleop.connect()."""
+
+    ik: VrIkOverrides = field(default_factory=VrIkOverrides)
+
+
+# ---------------------------------------------------------------------------
+# Joint-vector <-> teleop-dict conversion
+# ---------------------------------------------------------------------------
+
+
+def _joint_vec_to_teleop_dict(joint_positions: np.ndarray) -> Dict[str, float]:
+    """14-vector [L_j1..L_j6, L_grip, R_j1..R_j6, R_grip] (i2rt convention:
+    0=closed, 1=open) -> BiQuestTeleoperator dict ({hand}_joint_{1..6}.pos
+    rad, {hand}_gripper.pos 0=open..1=closed). Used to build the seed dict
+    for seed_qpos_from_obs()."""
+    jp = np.asarray(joint_positions, dtype=float)
+    assert jp.shape == (14,), f"expected a 14-vector, got {jp.shape}"
+    out: Dict[str, float] = {}
+    for hand, off in (("left", 0), ("right", 7)):
+        for j in range(ARM_DOFS):
+            out[f"{hand}_joint_{j + 1}.pos"] = float(jp[off + j])
+        i2rt_gripper = float(jp[off + 6])  # 0=closed..1=open
+        out[f"{hand}_gripper.pos"] = 1.0 - i2rt_gripper  # -> 0=open..1=closed
+    return out
+
+
+def _teleop_action_to_joint_vec(action: Dict[str, float]) -> np.ndarray:
+    """Inverse of ``_joint_vec_to_teleop_dict``: BiQuestTeleoperator.get_action()
+    dict -> flat 14-vector i2rt-convention command (gripper flipped back)."""
+    out = np.zeros(14, dtype=np.float32)
+    for hand, off in (("left", 0), ("right", 7)):
+        for j in range(ARM_DOFS):
+            out[off + j] = float(action[f"{hand}_joint_{j + 1}.pos"])
+        teleop_gripper = float(np.clip(action[f"{hand}_gripper.pos"], 0.0, 1.0))
+        out[off + 6] = 1.0 - teleop_gripper
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Inner loop
+# ---------------------------------------------------------------------------
+
+
+def dynamic_smoothing_vr(
+    env: RobotEnv, target_joints: np.ndarray, teleop: BiQuestTeleoperator
+) -> Dict[str, Any]:
+    """Copy of ``dynamic_smoothing`` that bails out of the sub-tick
+    interpolation early if the operator presses pause mid-interpolation, so
+    the pause response isn't stuck behind a (possibly multi-second, up to
+    100-substep) joint move already in flight."""
+    curr_joints = env.get_robot_state()["joint_positions"]
+    max_delta = float(np.abs(curr_joints - target_joints).max())
+    steps = min(int(max_delta / 0.01), 100)
+    if steps <= 1:
+        env.step_command_only(target_joints)
+    else:
+        for jnt in np.linspace(curr_joints, target_joints, steps):
+            env.step_command_only(jnt)
+            time.sleep(0.001)
+            if teleop.is_pause_pressed():
+                break
+    return env.get_obs()
+
+
+def run_one_rollout_vr(
+    env: RobotEnv,
+    policy: MolmoAct,
+    saver: EvalRolloutSaver,
+    instruction: str,
+    rollout_idx: int,
+    num_rollouts: int,
+    max_steps: int,
+    live_view: LiveCameraView,
+    teleop: BiQuestTeleoperator,
+    teleop_period_s: float,
+) -> RolloutOutcome:
+    """Execute one rollout with a pause/teleoperate/resume state machine.
+
+    ``mode`` is "policy" or "paused"; each outer-loop iteration executes
+    exactly one of the two branches (the paused branch ends in ``continue``),
+    so the robot is never driven from both the policy and the teleop in the
+    same tick. Only policy-driven ticks count against ``max_steps`` — time
+    spent paused/teleoperating is free.
+
+    End conditions (checked in both modes):
+
+    * ``cv2`` keypress ``y`` -> success (labeled)
+    * ``cv2`` keypress ``n`` -> failure (labeled)
+    * ``cv2`` keypress ``q`` -> quit (no label; rollout stays in ``eval/``)
+    * policy step >= ``max_steps`` -> timeout (stdin prompt afterwards)
+    """
+    chunk_size = max(1, int(policy.get_action_horizon()))
+    action_chunk: Optional[List[Any]] = None
+    chunk_offset = 0
+    total_policy_steps = 0
+    mode = "policy"
+    last_pause_btn = False
+
+    while total_policy_steps < max_steps:
+        pause_btn = teleop.is_pause_pressed()
+        rising_edge = pause_btn and not last_pause_btn
+        last_pause_btn = pause_btn
+
+        if rising_edge:
+            if mode == "policy":
+                seed = _joint_vec_to_teleop_dict(env.get_robot_state()["joint_positions"])
+                teleop.seed_qpos_from_obs(seed)
+                teleop.publish_state()
+                mode = "paused"
+                logger.info(
+                    "[vr] PAUSED at policy step %d — hold grip to teleoperate",
+                    total_policy_steps,
+                )
+            else:
+                mode = "policy"
+                action_chunk = None  # force a fresh policy.inference() next tick
+                chunk_offset = 0
+                teleop.publish_state()
+                logger.info("[vr] RESUMING policy control at step %d", total_policy_steps)
+
+        if mode == "paused":
+            t0 = time.perf_counter()
+            obs_pre = env.get_obs()
+            action = teleop.get_action()
+            # While the operator hasn't squeezed grip yet, get_action() returns
+            # the frozen seeded pose verbatim (BiQuestTeleoperator only updates
+            # qpos while that arm is engaged) — so "hold position" and "drive
+            # from teleop" are the same call, no special-casing needed.
+            env.step_command_only(_teleop_action_to_joint_vec(action))
+            obs_post = env.get_obs()
+            saver.add_step(obs_pre=obs_pre, obs_post=obs_post, source="human")
+
+            key = live_view.update(
+                obs=obs_pre,
+                rollout_idx=rollout_idx,
+                num_rollouts=num_rollouts,
+                step=total_policy_steps,
+                max_steps=max_steps,
+                instruction=f"[PAUSED/VR] {instruction}",
+            )
+            if key == "y":
+                return RolloutOutcome(end_reason="success", last_step=total_policy_steps)
+            if key == "n":
+                return RolloutOutcome(end_reason="failure", last_step=total_policy_steps)
+            if key == "q":
+                return RolloutOutcome(end_reason="quit", last_step=total_policy_steps)
+
+            elapsed = time.perf_counter() - t0
+            if elapsed < teleop_period_s:
+                time.sleep(teleop_period_s - elapsed)
+            continue
+
+        # ---- mode == "policy" ----
+        if action_chunk is None:
+            obs_for_policy = env.get_obs()
+            input_dict = policy.prepare_input(obs_for_policy, instruction)
+            t0 = time.time()
+            action_chunk = policy.inference(input_dict)["actions"]
+            chunk_offset = 0
+            log_collect_demos(
+                f"Policy inference {time.time() - t0:.3f}s ({len(action_chunk)} actions)",
+                "data_info",
+            )
+
+        action = np.asarray(action_chunk[chunk_offset])
+        obs_pre = env.get_obs()
+        obs_post = dynamic_smoothing_vr(env, action, teleop) or obs_pre
+        saver.add_step(obs_pre=obs_pre, obs_post=obs_post, source="policy")
+
+        key = live_view.update(
+            obs=obs_pre,
+            rollout_idx=rollout_idx,
+            num_rollouts=num_rollouts,
+            step=total_policy_steps + 1,
+            max_steps=max_steps,
+            instruction=instruction,
+        )
+        if key == "y":
+            return RolloutOutcome(end_reason="success", last_step=total_policy_steps + 1)
+        if key == "n":
+            return RolloutOutcome(end_reason="failure", last_step=total_policy_steps + 1)
+        if key == "q":
+            return RolloutOutcome(end_reason="quit", last_step=total_policy_steps + 1)
+
+        chunk_offset += 1
+        total_policy_steps += 1
+        if chunk_offset >= chunk_size:
+            action_chunk = None  # next tick fetches a fresh chunk; offset resets to 0
+
+    return RolloutOutcome(end_reason="timeout", last_step=max_steps)
+
+
+# ---------------------------------------------------------------------------
+# Session driver
+# ---------------------------------------------------------------------------
+
+
+def run_session_vr(
+    env: RobotEnv,
+    policy: MolmoAct,
+    left_cfg: Dict[str, Any],
+    right_cfg: Optional[Dict[str, Any]],
+    bimanual: bool,
+    num_rollouts: int,
+    teleop: BiQuestTeleoperator,
+    teleop_period_s: float,
+) -> None:
+    """Drive ``num_rollouts`` rollouts with VR pause/teleop/resume; convert the
+    labeled set to LeRobot at the end. Catches ``KeyboardInterrupt`` so an
+    in-progress rollout still gets flushed (as incomplete, with ``err.md``)."""
+    storage = left_cfg["storage"]
+    base_save_dir = Path(storage["base_dir"]) / "data" / storage["task_directory"]
+    max_steps = int(left_cfg.get("max_steps", 1000))
+    last_prompt = storage.get("language_instruction") or ""
+
+    eval_cfg = left_cfg.get("eval") or {}
+    cam_srv_cfg = eval_cfg.get("camera_server") or {}
+    pub_endpoint = cam_srv_cfg.get("pub_endpoint") if cam_srv_cfg.get("enabled") else None
+    live_view = LiveCameraView(
+        enabled=bool(eval_cfg.get("live_view_enabled", True)),
+        pub_endpoint=pub_endpoint,
+        recv_timeout_ms=int(cam_srv_cfg.get("recv_timeout_ms", 100)),
+    )
+
+    session_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    labeled_rollouts: List[Path] = []
+    saver: Optional[EvalRolloutSaver] = None
+    outcome: Optional[RolloutOutcome] = None
+
+    try:
+        for rollout_idx in range(num_rollouts):
+            move_to_start_position(env, bimanual, left_cfg, right_cfg)
+            instruction = prompt_instruction(rollout_idx, num_rollouts, last_prompt)
+            last_prompt = instruction
+
+            rollout_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            rollout_dir = base_save_dir / "eval" / rollout_timestamp
+            saver = EvalRolloutSaver(
+                rollout_dir=rollout_dir,
+                instruction=instruction,
+                max_workers=int(storage.get("saver_max_workers", 2)),
+                png_compress_level=int(storage.get("png_compress_level", 1)),
+            )
+
+            print(f"\n--- Rollout {rollout_idx + 1}/{num_rollouts} ---")
+            print(f"  instruction: {instruction}")
+            print(f"  rollout_dir: {rollout_dir}")
+            print("  VR: right-B pauses the policy; hold grip to teleoperate; right-B resumes.")
+
+            outcome = run_one_rollout_vr(
+                env=env,
+                policy=policy,
+                saver=saver,
+                instruction=instruction,
+                rollout_idx=rollout_idx,
+                num_rollouts=num_rollouts,
+                max_steps=max_steps,
+                live_view=live_view,
+                teleop=teleop,
+                teleop_period_s=teleop_period_s,
+            )
+
+            saver.flush()
+            label = resolve_label(outcome)
+            if label is not None:
+                new_path = move_rollout(rollout_dir, label, base_save_dir)
+                labeled_rollouts.append(new_path)
+                print(f"  -> labeled '{label}': {new_path}")
+            else:
+                print(f"  -> kept in eval/: {rollout_dir}")
+
+            saver = None
+            outcome = None
+    except KeyboardInterrupt:
+        print("\n[interrupt] Ctrl-C received — saving incomplete rollout, then converting...")
+        if saver is not None:
+            try:
+                saver.flush()
+                saver.write_err(
+                    reason="KeyboardInterrupt",
+                    step=outcome.last_step if outcome else saver.num_steps,
+                )
+                print(f"  -> incomplete rollout saved: {saver.rollout_dir}")
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                logger.exception("Failed to flush incomplete rollout: %s", exc)
+    finally:
+        live_view.close()
+        _convert_if_any(labeled_rollouts, base_save_dir, session_timestamp, left_cfg)
+
+
+def _convert_if_any(
+    labeled_rollouts: List[Path],
+    base_save_dir: Path,
+    session_timestamp: str,
+    left_cfg: Dict[str, Any],
+) -> None:
+    """Best-effort LeRobot conversion of this session's labeled rollouts."""
+    if not labeled_rollouts:
+        print("\n[session] No labeled rollouts this session — nothing to convert.")
+        return
+
+    lerobot_cfg = left_cfg.get("lerobot", {}) or {}
+    output_dir = base_save_dir / "eval_lerobot_v30" / session_timestamp
+    print(
+        f"\n[session] Converting {len(labeled_rollouts)} labeled rollouts "
+        f"to LeRobot v3.0 at {output_dir} ..."
+    )
+    try:
+        convert_session_to_lerobot(
+            session_rollout_dirs=labeled_rollouts,
+            output_dir=output_dir,
+            fps=int(lerobot_cfg.get("fps", left_cfg.get("hz", 30))),
+            robot_type=str(lerobot_cfg.get("robot_type", "molmoact_dual_arm")),
+            repo_id=str(lerobot_cfg.get("hf_repo_id", "local/eval_session")),
+            action_mode=str(lerobot_cfg.get("action_mode", "next_joint_fields")),
+            vcodec=str(lerobot_cfg.get("vcodec", "libsvtav1")),
+            sanitize_online_viz_meta=bool(lerobot_cfg.get("sanitize_online_viz_meta", True)),
+            image_writer_processes=int(lerobot_cfg.get("image_writer_processes", 0)),
+            image_writer_threads=int(lerobot_cfg.get("image_writer_threads", 0)),
+            parallel_encoding=bool(lerobot_cfg.get("parallel_encoding", True)),
+        )
+    except Exception as exc:  # noqa: BLE001 — keep raw rollouts even if conversion fails
+        logger.exception("LeRobot conversion failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    atexit.register(_park_robot)
+
+    args = tyro.cli(Args)
+    if args.num_rollouts < 1:
+        raise SystemExit("--num_rollouts must be >= 1")
+
+    env, left_cfg, right_cfg, bimanual = _build_env(args)
+
+    global _env, _bimanual, _left_cfg, _right_cfg, _teleop
+    _env = env
+    _bimanual = bimanual
+    _left_cfg = left_cfg
+    _right_cfg = right_cfg
+
+    if bimanual:
+        move_to_start_position(env, True, left_cfg, right_cfg)
+    else:
+        move_to_start_position(env, False, left_cfg)
+
+    print(f"Launching robot: {env.robot().__class__.__name__}")
+    print(f"Control loop: {left_cfg.get('hz', 30)} Hz")
+    print(
+        f"Rollouts this session: {args.num_rollouts}, "
+        f"max_steps: {left_cfg.get('max_steps', 1000)}"
+    )
+
+    # Rest pose: LEFT_REST_POSE/RIGHT_REST_POSE env vars (same convention as
+    # vr-teleop-kit/examples/teleop_bi_yam.py) falling back to each config's
+    # agent.start_joints[:6].
+    left_fallback = list(left_cfg.get("agent", {}).get("start_joints", [0.0] * 7))[:6] or [0.0] * 6
+    right_fallback = (
+        list(right_cfg.get("agent", {}).get("start_joints", [0.0] * 7))[:6]
+        if right_cfg is not None
+        else [0.0] * 6
+    ) or [0.0] * 6
+    rest_left = parse_rest_pose_env("LEFT_REST_POSE", left_fallback)
+    rest_right = parse_rest_pose_env("RIGHT_REST_POSE", right_fallback)
+
+    print(f"Connecting VR teleop relay at {args.ws_url} ...")
+    teleop = BiQuestTeleoperator(
+        BiQuestTeleoperatorConfig(
+            id="molmoact-vr-eval",
+            ws_url=args.ws_url,
+            connect_timeout_s=args.connect_timeout_s,
+            rest_qpos_left=rest_left,
+            rest_qpos_right=rest_right,
+            **_ik_kwargs(args.ik),
+        )
+    )
+    teleop.connect()
+    _teleop = teleop
+    print("VR teleop connected. Right-B pauses the policy; hold grip to teleoperate.")
+
+    eval_cfg = left_cfg.get("eval") or {}
+    mode = eval_cfg.get("mode", "server")
+    if mode == "local":
+        policy = MolmoActLocal(**(eval_cfg.get("local") or {}))
+    elif mode == "server":
+        policy = MolmoAct(server=eval_cfg.get("molmoact_server"))
+    else:
+        raise SystemExit(f"eval.mode must be 'server' or 'local', got {mode!r}")
+
+    teleop_period_s = 1.0 / max(1.0, float(args.teleop_freq_hz))
+    run_session_vr(
+        env=env,
+        policy=policy,
+        left_cfg=left_cfg,
+        right_cfg=right_cfg,
+        bimanual=bimanual,
+        num_rollouts=args.num_rollouts,
+        teleop=teleop,
+        teleop_period_s=teleop_period_s,
+    )
+
+
+if __name__ == "__main__":
+    main()

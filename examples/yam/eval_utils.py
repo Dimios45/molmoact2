@@ -94,6 +94,7 @@ class EvalRolloutSaver:
         self,
         obs_pre: Dict[str, Any],
         obs_post: Dict[str, Any],
+        source: str = "policy",
     ) -> None:
         """Buffer one control-step record.
 
@@ -101,11 +102,15 @@ class EvalRolloutSaver:
         (the image the policy "sees" for that step) and ``obs_post`` is the
         observation after applying the action. ``next_state`` mirrors the
         data-collection convention used in ``DataSaver``: the observed post-step
-        joint positions, not the commanded action.
+        joint positions, not the commanded action. ``source`` tags who produced
+        the action for this step (``"policy"`` or ``"human"``) — the VR DAgger
+        launcher passes ``"human"`` for teleop-driven steps; every other caller
+        keeps the default, so existing rollouts are unaffected.
         """
         record: Dict[str, Any] = {
             "state": np.asarray(obs_pre["joint_positions"], dtype=np.float32).copy(),
             "next_state": np.asarray(obs_post["joint_positions"], dtype=np.float32).copy(),
+            "source": str(source),
         }
         for obs_key, cam_key in self.CAMERA_OBS_TO_KEY.items():
             img = obs_pre.get(obs_key)
@@ -138,6 +143,7 @@ class EvalRolloutSaver:
 
         states = np.stack([rec["state"] for rec in self._buffer]).astype(np.float32)
         next_states = np.stack([rec["next_state"] for rec in self._buffer]).astype(np.float32)
+        sources = np.array([rec["source"] for rec in self._buffer], dtype=h5py.string_dtype())
         cam_names_stripped = [k.replace("_rgb", "") for k in cam_keys_present]
 
         h5_path = self.rollout_dir / "episode.h5"
@@ -151,6 +157,7 @@ class EvalRolloutSaver:
             f.create_dataset(
                 "next_state", data=next_states, compression="gzip", compression_opts=4
             )
+            f.create_dataset("source", data=sources)
 
         logger.info(
             "Saved rollout: %s (%d steps, cameras=%s)",

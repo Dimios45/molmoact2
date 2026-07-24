@@ -147,3 +147,78 @@ Sanity-check the cameras independently of the eval loop:
 ```bash
 python examples/yam/camera_client.py --mode sub      # subscribe to the PUB stream
 ```
+
+## VR (Meta Quest) human-in-the-loop handoff
+
+`launch_yaml_eval_molmoact_vr.py` is a sibling entry point (not a flag on the
+launcher above) that adds a DAgger-style pause / teleoperate / resume loop on
+top of the same eval session, using the `vr-teleop-kit` WebXR stack (see
+`../../vr-teleop-kit/README.md`) for the Quest side.
+
+On the Quest controller: right-**B** pauses the policy (the robot holds its
+current position); hold **grip** on either hand to drive that arm directly via
+VR teleop/IK; release grip to freeze in place again; right-**B** again resumes
+the policy from wherever the arm ended up (a fresh policy inference call is
+issued — no stale action chunk is replayed).
+
+### Install (once, on the YAM NUC)
+
+```bash
+pip install -r examples/yam/requirements.txt      # unchanged base deps
+pip install -e /path/to/vr-teleop-kit             # bare package; see requirements-vr.txt
+```
+
+### Topology
+
+- **4090 GPU box** — `host_server_yam.py`, unchanged.
+- **YAM NUC** — camera server, the `vr-teleop-relay` (new), and
+  `launch_yaml_eval_molmoact_vr.py` (new).
+- **Meta Quest** — browser loads the relay's WebXR page over LAN.
+
+### Run a session
+
+Three terminals/tmux panes on the NUC:
+
+**Pane A — camera server** (unchanged):
+
+```bash
+bash examples/yam/start_camera_server.sh
+```
+
+**Pane B — vr-teleop relay** (new). Quest and NUC share Wi-Fi here, so use the
+LAN HTTPS transport (not USB `adb reverse`):
+
+```bash
+cd /path/to/vr-teleop-kit
+mkdir -p certs   # first time only
+openssl req -x509 -newkey rsa:4096 -nodes -days 825 \
+    -keyout certs/key.pem -out certs/cert.pem \
+    -subj "/CN=$(hostname)" \
+    -addext "subjectAltName=DNS:$(hostname),DNS:localhost,IP:127.0.0.1,IP:<nuc-lan-ip>"
+vr-teleop-relay --host 0.0.0.0 --ssl-keyfile certs/key.pem --ssl-certfile certs/cert.pem
+```
+
+**Pane C — the VR-aware eval launcher** (from the molmoact2 repo root):
+
+```bash
+export YAM_XML=/path/to/i2rt/i2rt/robot_models/arm/yam/yam.xml   # or an ./i2rt clone
+export LEFT_REST_POSE="0,0,0,0,0,0,1.0"    # optional; falls back to configs' start_joints
+export RIGHT_REST_POSE="0,0,0,0,0,0,0.0"   # optional
+python examples/yam/launch_yaml_eval_molmoact_vr.py \
+    --left_config_path  examples/yam/configs/yam_left.yaml \
+    --right_config_path examples/yam/configs/yam_right.yaml \
+    --ws-url wss://127.0.0.1:8443/ws \
+    -n 10
+```
+
+(`wss://127.0.0.1` connects locally to the relay in Pane B; the teleop client
+skips TLS validation specifically for `localhost`/`127.0.0.1`, so the
+self-signed cert doesn't need to be trusted on the NUC itself.)
+
+**Quest headset:** browser → `https://<nuc-lan-ip>:8443/`, accept the
+self-signed-cert warning, enter VR, run the one-time wrist-calibration ritual,
+then operate as described above.
+
+Rollouts recorded with this launcher tag each step's `source` (`"policy"` or
+`"human"`) in `episode.h5`, so DAgger-corrected segments stay distinguishable
+from policy-driven ones.

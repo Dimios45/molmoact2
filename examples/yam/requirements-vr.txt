@@ -1,0 +1,26 @@
+# Additional deps for launch_yaml_eval_molmoact_vr.py (VR DAgger handoff).
+#
+# Install into the SAME environment as requirements.txt, on the YAM NUC:
+#     pip install -e /path/to/vr-teleop-kit
+#
+# That installs the BARE vr-teleop-kit package only (numpy, mujoco,
+# websockets) — do NOT install its [relay] or [lerobot] extras here:
+#
+#   * [relay]   (fastapi, uvicorn, aiortc, av, opencv-python-headless) is only
+#     needed by the `vr-teleop-relay` process itself. Run that as its own
+#     separate process with its own venv, installed from within the
+#     vr-teleop-kit checkout:
+#         pip install -e "/path/to/vr-teleop-kit[relay]"
+#     Mixing it into this launcher's env risks an aiortc/av vs.
+#     pyrealsense2/torch/transformers dependency clash for no benefit — the
+#     launcher never imports the relay.
+#
+#   * [lerobot] pulls the full `lerobot` package + its own torch stack, but
+#     BiQuestTeleoperator is used directly (not through LeRobot's plugin
+#     registry) — not needed here.
+#
+# i2rt (the YAM CAN/motor driver + MuJoCo IK model files, YAM_XML) is already
+# required by requirements.txt / gello_min/yam.py — no separate install step,
+# just make sure YAM_XML is set or an ./i2rt clone is discoverable from
+# wherever launch_yaml_eval_molmoact_vr.py is run (same requirement
+# vr-teleop-kit/examples/teleop_bi_yam.py documents).
