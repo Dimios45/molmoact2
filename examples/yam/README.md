@@ -191,7 +191,58 @@ vr-teleop-kit venv (`pip install -e "/path/to/vr-teleop-kit[relay]"`).
 > the same USB devices. The operator watches the scene via the `YAM Eval`
 > cv2 window (and Quest passthrough / direct line of sight).
 
-### One-command bring-up (recommended)
+### Safety + sim-first (do this before ever powering the arms)
+
+`launch_yaml_eval_molmoact_vr.py` has guards so you validate everything
+without hardware first:
+
+- `--sim` runs against i2rt MuJoCo sim robots — **no CAN, no hardware
+  touched**. Watch the sim arm in `vr-teleop-kit/tools/viewer_client.py`.
+- `--no-policy` is a teleop-only sanity loop (no policy, no camera server, no
+  4090): the arm holds until you grip to move it. The smallest first test that
+  VR control maps sanely to the arm.
+- On hardware (no `--sim`) the launcher **blocks and asks you to type `GO`**
+  before any motion, and nothing is commanded if you abort. Disable only with
+  `--no-require-confirm`.
+- `--max-joint-step-rad` (default `0.3`) clamps each policy step so a single
+  bad action can't lunge the arm.
+
+**Stage 1 — teleop-only sim** (terminals; needs only the relay + Quest):
+
+```bash
+# T1 relay
+cd vr-teleop-kit && .venv/bin/vr-teleop-relay
+# T2 Quest over USB
+adb reverse tcp:8443 tcp:8443
+# T3 + T4 watch the sim arms
+cd vr-teleop-kit && .venv/bin/python tools/viewer_client.py --arm right --from-id molmoact-vr-eval
+cd vr-teleop-kit && .venv/bin/python tools/viewer_client.py --arm left  --from-id molmoact-vr-eval
+# T5 the launcher (from molmoact2 root)
+export YAM_XML=/home/yambox/i2rt/i2rt/robot_models/arm/yam/yam.xml
+examples/yam/.venv/bin/python examples/yam/launch_yaml_eval_molmoact_vr.py \
+    --left_config_path examples/yam/configs/yam_left.yaml \
+    --right_config_path examples/yam/configs/yam_right.yaml \
+    --ws-url ws://127.0.0.1:8443/ws --sim --no-policy -n 1
+# Quest browser -> http://127.0.0.1:8443/ -> enter VR -> calibrate -> grip to move.
+```
+
+**Stage 2 — full sim** (adds the policy + cameras; still no arm hardware). Also
+start the camera server (T0) and the 4090 server, then drop `--no-policy`:
+
+```bash
+# T0 camera server
+examples/yam/.venv/bin/python examples/yam/camera_server.py --config examples/yam/configs/yam_left.yaml
+# T5 launcher (policy drives the SIM arm; right-B/grip to intervene)
+examples/yam/.venv/bin/python examples/yam/launch_yaml_eval_molmoact_vr.py \
+    --left_config_path examples/yam/configs/yam_left.yaml \
+    --right_config_path examples/yam/configs/yam_right.yaml \
+    --ws-url ws://127.0.0.1:8443/ws --sim -n 1
+```
+
+**Stage 3 — hardware.** Same as Stage 2 **without** `--sim`. The launcher will
+prompt for `GO` before the arms move. Keep a hand on the e-stop.
+
+### One-command bring-up (tmux)
 
 Edit `examples/yam/run/nuc.env` once — set `MOLMOACT_SERVER` to the 4090
 box's LAN address (the rest is prefilled for this NUC) — then:

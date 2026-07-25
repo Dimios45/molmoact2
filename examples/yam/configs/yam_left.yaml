@@ -4,16 +4,18 @@
 # right-arm robot block.
 
 # 3 RealSense cameras, in the order MolmoAct2-BimanualYAM was trained on.
-# Serials for this NUC (yambox-GEM12), read from the RealSense by-id paths /
-# vr-teleop-kit/cams.env. front_camera plays the trained "top" role.
+# These are the pyrealsense2 device serials (NOT the /dev/v4l/by-id numbers in
+# cams.env — those differ). Roles mapped to cams.env by USB bus position:
+#   8-1.4.2 top/front, 8-1.4.4 left wrist, 8-1.4.1 right wrist.
+# front_camera plays the trained "top" role.
 sensors:
   cameras:
     left_camera:
-      device_id: "254623070863"
+      device_id: "409122274921"
     front_camera:
-      device_id: "254623070531"
+      device_id: "352122273221"
     right_camera:
-      device_id: "254623070417"
+      device_id: "352122271723"
 
 # Left YAM arm. `channel` is the CAN interface name from `ip link show`.
 # This NUC exposes can0 (left) / can1 (right), matching vr-teleop-kit's

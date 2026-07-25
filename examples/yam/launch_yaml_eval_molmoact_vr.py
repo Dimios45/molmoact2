@@ -31,6 +31,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass, field, fields
 from datetime import datetime
@@ -79,10 +80,14 @@ _left_cfg: Optional[Dict[str, Any]] = None
 _right_cfg: Optional[Dict[str, Any]] = None
 _teleop: Optional[BiQuestTeleoperator] = None
 _cleanup_done: bool = False
+_motion_armed: bool = False  # set True only after motion is confirmed/started
 
 
 def _park_robot() -> None:
-    """atexit hook: disconnect the teleop and park the arm(s), regardless of exit path."""
+    """atexit hook: disconnect the teleop and park the arm(s), regardless of exit path.
+
+    Only parks if motion was ever armed — so aborting at the pre-motion
+    confirmation prompt exits without commanding the arm at all."""
     global _cleanup_done
     if _cleanup_done or _env is None:
         return
@@ -92,6 +97,9 @@ def _park_robot() -> None:
             _teleop.disconnect()
         except Exception as exc:  # noqa: BLE001 — best-effort cleanup
             logger.warning("Teleop disconnect failed: %s", exc)
+    if not _motion_armed:
+        print("No motion was armed — exiting without commanding the arm.")
+        return
     print("Parking robot at start position...")
     try:
         if _bimanual:
@@ -157,6 +165,34 @@ class Args:
     connect_timeout_s: float = 5.0
     """How long to wait for the initial WS handshake in teleop.connect()."""
 
+    sim: bool = False
+    """Run against i2rt MuJoCo sim robots (no CAN / no hardware). Forces sim
+    regardless of the config's robot block. Use this to validate the whole
+    pause/teleop/resume flow safely before ever powering the arms. Also
+    auto-enables --viewer-publish so vr-teleop-kit's tools/viewer_client.py
+    renders the sim arm during policy control too."""
+
+    no_policy: bool = False
+    """Teleop-only sanity loop: skip the MolmoAct policy, camera server, and
+    live viewer entirely. The arm holds position until you pause (right-B) and
+    grip to move it. Needs only the relay + Quest (+ --sim). The smallest,
+    safest first test of the VR handoff. Implies no data recording."""
+
+    max_joint_step_rad: float = 0.3
+    """SAFETY clamp: each policy step, the commanded target for any single
+    joint is capped to within this many radians of the current measured
+    position, so one bad/outlier action can't lunge the arm. 0 disables.
+    Applies to policy motion only (teleop is already reach-limited)."""
+
+    viewer_publish: bool = False
+    """Publish the follower's measured pose to the relay every step so
+    tools/viewer_client.py tracks the real arm during policy control, not just
+    teleop. Auto-enabled by --sim; harmless (extra WS traffic) on hardware."""
+
+    require_confirm: bool = True
+    """On hardware (not --sim), require typing GO before any arm motion. Set
+    False only for unattended runs you have separately made safe."""
+
     ik: VrIkOverrides = field(default_factory=VrIkOverrides)
 
 
@@ -199,13 +235,34 @@ def _teleop_action_to_joint_vec(action: Dict[str, float]) -> np.ndarray:
 
 
 def dynamic_smoothing_vr(
-    env: RobotEnv, target_joints: np.ndarray, teleop: BiQuestTeleoperator
+    env: RobotEnv,
+    target_joints: np.ndarray,
+    teleop: BiQuestTeleoperator,
+    max_joint_step_rad: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Copy of ``dynamic_smoothing`` that bails out of the sub-tick
     interpolation early if the operator presses pause mid-interpolation, so
     the pause response isn't stuck behind a (possibly multi-second, up to
-    100-substep) joint move already in flight."""
+    100-substep) joint move already in flight.
+
+    ``max_joint_step_rad`` (when > 0) clamps ``target_joints`` so no single
+    joint is commanded more than that many radians away from the current
+    measured position — a safety limit so one outlier policy action can't
+    lunge the arm. The policy still converges over subsequent steps."""
     curr_joints = env.get_robot_state()["joint_positions"]
+    target_joints = np.asarray(target_joints, dtype=float)
+    if max_joint_step_rad and max_joint_step_rad > 0.0:
+        lo = curr_joints - max_joint_step_rad
+        hi = curr_joints + max_joint_step_rad
+        clamped = np.clip(target_joints, lo, hi)
+        if not np.array_equal(clamped, target_joints):
+            logger.warning(
+                "[safety] policy target clamped to +/-%.2f rad/step (max requested "
+                "delta was %.2f rad)",
+                max_joint_step_rad,
+                float(np.abs(curr_joints - target_joints).max()),
+            )
+        target_joints = clamped
     max_delta = float(np.abs(curr_joints - target_joints).max())
     steps = min(int(max_delta / 0.01), 100)
     if steps <= 1:
@@ -219,6 +276,48 @@ def dynamic_smoothing_vr(
     return env.get_obs()
 
 
+def _infer_watching_pause(
+    policy: MolmoAct, input_dict: Any, teleop: BiQuestTeleoperator, poll_hz: float = 50.0
+) -> Tuple[Optional[List[Any]], bool]:
+    """Run ``policy.inference`` in a worker thread while polling the pause
+    button, so a right-B press *during* the (multi-second) inference call is
+    not lost.
+
+    The HTTP inference call can't be cancelled, so the chunk still finishes;
+    we return ``(actions, pause_seen)`` and the caller honors the pause
+    instead of executing the fresh chunk. Without this, the control loop is
+    blocked inside inference() and only samples the button between calls.
+
+    ``pause_seen`` fires on a *fresh* press (release->press edge) during the
+    call, not on a button already held when inference began — otherwise the B
+    press the operator used to RESUME (still held as the next inference starts)
+    would be misread as an immediate new pause, ping-ponging pause/resume."""
+    result: Dict[str, Any] = {}
+    error: Dict[str, BaseException] = {}
+
+    def _run() -> None:
+        try:
+            result["actions"] = policy.inference(input_dict)["actions"]
+        except BaseException as exc:  # noqa: BLE001 — re-raised on the caller thread
+            error["exc"] = exc
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    pause_seen = False
+    prev = teleop.is_pause_pressed()  # button state at inference start (may still be held)
+    period = 1.0 / max(1.0, poll_hz)
+    while th.is_alive():
+        cur = teleop.is_pause_pressed()
+        if cur and not prev:      # rising edge only: a genuinely new press
+            pause_seen = True
+        prev = cur
+        time.sleep(period)
+    th.join()
+    if "exc" in error:
+        raise error["exc"]
+    return result.get("actions"), pause_seen
+
+
 def run_one_rollout_vr(
     env: RobotEnv,
     policy: MolmoAct,
@@ -230,6 +329,8 @@ def run_one_rollout_vr(
     live_view: LiveCameraView,
     teleop: BiQuestTeleoperator,
     teleop_period_s: float,
+    max_joint_step_rad: float = 0.0,
+    viewer_publish: bool = False,
 ) -> RolloutOutcome:
     """Execute one rollout with a pause/teleoperate/resume state machine.
 
@@ -312,17 +413,42 @@ def run_one_rollout_vr(
             obs_for_policy = env.get_obs()
             input_dict = policy.prepare_input(obs_for_policy, instruction)
             t0 = time.time()
-            action_chunk = policy.inference(input_dict)["actions"]
+            action_chunk, paused_during = _infer_watching_pause(policy, input_dict, teleop)
             chunk_offset = 0
             log_collect_demos(
                 f"Policy inference {time.time() - t0:.3f}s ({len(action_chunk)} actions)",
                 "data_info",
             )
+            # Honor a pause pressed *during* the (multi-second) inference call:
+            # drop into paused/teleop mode instead of executing the fresh chunk.
+            if paused_during:
+                seed = _joint_vec_to_teleop_dict(env.get_robot_state()["joint_positions"])
+                teleop.seed_qpos_from_obs(seed)
+                teleop.publish_state()
+                mode = "paused"
+                action_chunk = None
+                chunk_offset = 0
+                last_pause_btn = teleop.is_pause_pressed()  # avoid a spurious rising edge
+                logger.info(
+                    "[vr] PAUSED (right-B during inference) at policy step %d — hold grip to teleoperate",
+                    total_policy_steps,
+                )
+                continue
 
         action = np.asarray(action_chunk[chunk_offset])
         obs_pre = env.get_obs()
-        obs_post = dynamic_smoothing_vr(env, action, teleop) or obs_pre
+        obs_post = dynamic_smoothing_vr(env, action, teleop, max_joint_step_rad) or obs_pre
         saver.add_step(obs_pre=obs_pre, obs_post=obs_post, source="policy")
+
+        # Mirror the follower's new pose to the relay so viewer_client.py
+        # tracks the arm during policy control too. seed_qpos_from_obs
+        # force-disengages the clutch (see its docstring), so this can't leak
+        # into the next teleop intervention.
+        if viewer_publish:
+            teleop.seed_qpos_from_obs(
+                _joint_vec_to_teleop_dict(np.asarray(obs_post["joint_positions"]))
+            )
+            teleop.publish_state()
 
         key = live_view.update(
             obs=obs_pre,
@@ -361,6 +487,8 @@ def run_session_vr(
     num_rollouts: int,
     teleop: BiQuestTeleoperator,
     teleop_period_s: float,
+    max_joint_step_rad: float = 0.0,
+    viewer_publish: bool = False,
 ) -> None:
     """Drive ``num_rollouts`` rollouts with VR pause/teleop/resume; convert the
     labeled set to LeRobot at the end. Catches ``KeyboardInterrupt`` so an
@@ -415,6 +543,8 @@ def run_session_vr(
                 live_view=live_view,
                 teleop=teleop,
                 teleop_period_s=teleop_period_s,
+                max_joint_step_rad=max_joint_step_rad,
+                viewer_publish=viewer_publish,
             )
 
             saver.flush()
@@ -481,6 +611,54 @@ def _convert_if_any(
 
 
 # ---------------------------------------------------------------------------
+# Safety + teleop-only helpers
+# ---------------------------------------------------------------------------
+
+
+def _confirm_hardware_motion(sim: bool, require_confirm: bool) -> None:
+    """Block until the operator explicitly authorizes motion on real hardware.
+    No-op in --sim or when --require-confirm is disabled. Aborting here exits
+    before ``_motion_armed`` is set, so nothing is ever commanded."""
+    if sim or not require_confirm:
+        return
+    print("\n" + "=" * 66)
+    print(" HARDWARE MODE — the arms are about to MOVE: first to the start")
+    print(" pose, then under policy control. Clear the workspace and keep a")
+    print(" hand on the e-stop. Validate in --sim first if you haven't.")
+    print("=" * 66)
+    try:
+        resp = input(" Type GO then Enter to allow motion (anything else aborts): ").strip()
+    except EOFError:
+        resp = ""
+    if resp != "GO":
+        raise SystemExit("Aborted before any motion (no 'GO').")
+
+
+def run_teleop_only(
+    env: RobotEnv, teleop: BiQuestTeleoperator, teleop_period_s: float
+) -> None:
+    """Teleop-only sanity loop: no policy, no cameras, no recording.
+
+    Hold grip on either hand to drive that arm; release to hold; Ctrl-C to
+    exit. Each tick calls ``teleop.get_action()``, which also broadcasts
+    ``ik_state`` so ``tools/viewer_client.py`` renders the arm. The smallest,
+    safest first check that VR control maps sanely to the arm."""
+    print("\n[teleop-only] Hold grip to move each arm; release to hold in place.")
+    print("[teleop-only] Watch it live:  python tools/viewer_client.py  (in vr-teleop-kit)")
+    print("[teleop-only] Ctrl-C to finish.\n")
+    try:
+        while True:
+            t0 = time.perf_counter()
+            action = teleop.get_action()
+            env.step_command_only(_teleop_action_to_joint_vec(action))
+            elapsed = time.perf_counter() - t0
+            if elapsed < teleop_period_s:
+                time.sleep(teleop_period_s - elapsed)
+    except KeyboardInterrupt:
+        print("\n[teleop-only] done.")
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -494,23 +672,16 @@ def main() -> None:
 
     env, left_cfg, right_cfg, bimanual = _build_env(args)
 
-    global _env, _bimanual, _left_cfg, _right_cfg, _teleop
+    global _env, _bimanual, _left_cfg, _right_cfg, _teleop, _motion_armed
     _env = env
     _bimanual = bimanual
     _left_cfg = left_cfg
     _right_cfg = right_cfg
 
-    if bimanual:
-        move_to_start_position(env, True, left_cfg, right_cfg)
-    else:
-        move_to_start_position(env, False, left_cfg)
-
-    print(f"Launching robot: {env.robot().__class__.__name__}")
-    print(f"Control loop: {left_cfg.get('hz', 30)} Hz")
-    print(
-        f"Rollouts this session: {args.num_rollouts}, "
-        f"max_steps: {left_cfg.get('max_steps', 1000)}"
-    )
+    viewer_publish = bool(args.viewer_publish or args.sim)
+    print(f"Robot mode : {'SIM (i2rt MuJoCo — no hardware)' if args.sim else 'HARDWARE'}")
+    print(f"Robot      : {env.robot().__class__.__name__}")
+    print(f"Control    : {left_cfg.get('hz', 30)} Hz, max_steps={left_cfg.get('max_steps', 1000)}")
 
     # Rest pose: LEFT_REST_POSE/RIGHT_REST_POSE env vars (same convention as
     # vr-teleop-kit/examples/teleop_bi_yam.py) falling back to each config's
@@ -524,6 +695,8 @@ def main() -> None:
     rest_left = parse_rest_pose_env("LEFT_REST_POSE", left_fallback)
     rest_right = parse_rest_pose_env("RIGHT_REST_POSE", right_fallback)
 
+    # Connect the teleop first (no motion happens on connect — just the WS
+    # handshake + in-VR wrist calibration).
     print(f"Connecting VR teleop relay at {args.ws_url} ...")
     teleop = BiQuestTeleoperator(
         BiQuestTeleoperatorConfig(
@@ -537,8 +710,21 @@ def main() -> None:
     )
     teleop.connect()
     _teleop = teleop
-    print("VR teleop connected. Right-B pauses the policy; hold grip to teleoperate.")
+    print("VR teleop connected.")
 
+    # Gate ALL arm motion behind an explicit operator confirmation on hardware.
+    _confirm_hardware_motion(args.sim, args.require_confirm)
+    _motion_armed = True  # from here on, _park_robot is allowed to move the arm
+
+    teleop_period_s = 1.0 / max(1.0, float(args.teleop_freq_hz))
+
+    # --- teleop-only sanity loop (no policy / cameras / recording) ---------
+    if args.no_policy:
+        move_to_start_position(env, bimanual, left_cfg, right_cfg)
+        run_teleop_only(env, teleop, teleop_period_s)
+        return
+
+    # --- full policy + human-in-the-loop session --------------------------
     eval_cfg = left_cfg.get("eval") or {}
     mode = eval_cfg.get("mode", "server")
     if mode == "local":
@@ -548,7 +734,14 @@ def main() -> None:
     else:
         raise SystemExit(f"eval.mode must be 'server' or 'local', got {mode!r}")
 
-    teleop_period_s = 1.0 / max(1.0, float(args.teleop_freq_hz))
+    print("Right-B pauses the policy; hold grip to teleoperate; right-B resumes.")
+    if viewer_publish:
+        print("[view] publishing follower pose — run tools/viewer_client.py to watch.")
+    if args.max_joint_step_rad:
+        print(f"[safety] policy step clamp: +/-{args.max_joint_step_rad} rad per joint per step")
+
+    # run_session_vr issues the first (post-confirmation) move at the start of
+    # each rollout, so no separate pre-move here.
     run_session_vr(
         env=env,
         policy=policy,
@@ -558,6 +751,8 @@ def main() -> None:
         num_rollouts=args.num_rollouts,
         teleop=teleop,
         teleop_period_s=teleop_period_s,
+        max_joint_step_rad=args.max_joint_step_rad,
+        viewer_publish=viewer_publish,
     )
 
 

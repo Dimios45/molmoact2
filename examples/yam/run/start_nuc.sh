@@ -37,18 +37,37 @@ KEY="$VR_KIT/certs/key.pem"
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 # ---- preflight ---------------------------------------------------------
+USE_TLS="${USE_TLS:-0}"
 [[ -x "$CLIENT_PY" ]] || die "client venv missing: $CLIENT_PY (run: examples/yam/run/setup_client_env.sh)"
 [[ -x "$RELAY_BIN" ]] || die "relay not installed: $RELAY_BIN (pip install -e \"$VR_KIT[relay]\" in its venv)"
-[[ -f "$CERT" && -f "$KEY" ]] || die "TLS cert/key missing under $VR_KIT/certs/ (see README VR section)"
 [[ -f "$YAM_XML" ]] || die "YAM_XML not found: $YAM_XML"
 [[ "$MOLMOACT_SERVER" == *".___"* || -z "$MOLMOACT_SERVER" ]] && \
     die "set MOLMOACT_SERVER (the 4090 box) in $SCRIPT_DIR/nuc.env"
+if [[ "$USE_TLS" == "1" ]]; then
+    [[ -f "$CERT" && -f "$KEY" ]] || die "USE_TLS=1 but cert/key missing under $VR_KIT/certs/"
+fi
 
 echo "molmoact2 root : $ROOT"
 echo "vr-teleop-kit  : $VR_KIT"
 echo "4090 server    : $MOLMOACT_SERVER"
-echo "relay WS       : $WS_URL"
+echo "relay WS       : $WS_URL  (TLS=$USE_TLS)"
 echo "rollouts       : $NUM_ROLLOUTS"
+
+# adb reverse so the USB-tethered Quest reaches the relay on 127.0.0.1:8443
+# (the proven low-latency transport). Non-fatal: if the headset isn't plugged
+# in yet, run `adb reverse tcp:8443 tcp:8443` by hand once it is. Skipped for
+# the Wi-Fi/TLS path.
+if [[ "$USE_TLS" != "1" ]]; then
+    if command -v adb >/dev/null; then
+        if adb reverse tcp:8443 tcp:8443 2>/dev/null; then
+            echo "adb reverse    : tcp:8443 -> Quest OK"
+        else
+            echo "WARNING: adb reverse failed — plug in/authorize the Quest, then: adb reverse tcp:8443 tcp:8443"
+        fi
+    else
+        echo "WARNING: adb not found — install platform-tools, or use the Wi-Fi path (USE_TLS=1)."
+    fi
+fi
 
 # Confirm the 4090 server is reachable (non-fatal warning — it may still be
 # starting up). Strips scheme/path to a host:port for the TCP probe.
@@ -73,8 +92,12 @@ tmux new-session -d -s "$S" -n cams -c "$ROOT" \
 # Pane 1: vr-teleop relay (pose/haptics + WebXR page). It lazy-opens cameras
 # only on a WebRTC request, so it won't fight the camera server unless the
 # operator explicitly enables in-VR camera panels.
-tmux new-window -t "$S" -n relay -c "$VR_KIT" \
-    "$RELAY_BIN --host 0.0.0.0 --ssl-keyfile $KEY --ssl-certfile $CERT; exec bash"
+if [[ "$USE_TLS" == "1" ]]; then
+    RELAY_CMD="$RELAY_BIN --host 0.0.0.0 --ssl-keyfile $KEY --ssl-certfile $CERT"
+else
+    RELAY_CMD="$RELAY_BIN"          # defaults: 127.0.0.1:8443, plain ws (for adb reverse)
+fi
+tmux new-window -t "$S" -n relay -c "$VR_KIT" "$RELAY_CMD; exec bash"
 
 # ---- wait for cams + relay to be listening -----------------------------
 wait_port() {  # host port label timeout_s
@@ -100,7 +123,11 @@ tmux new-window -t "$S" -n eval -c "$ROOT" \
 
 echo
 echo "Stack up in tmux session '$S':  cams | relay | eval"
-echo "  Quest headset -> https://192.168.0.180:8443/  (accept the cert warning, enter VR)"
+if [[ "$USE_TLS" == "1" ]]; then
+    echo "  Quest headset -> https://192.168.0.180:8443/  (accept the cert warning, enter VR)"
+else
+    echo "  Quest headset (USB) -> http://127.0.0.1:8443/  (via adb reverse; enter VR)"
+fi
 echo "  Stop everything:  examples/yam/run/stop_nuc.sh"
 
 if (( DETACH )); then

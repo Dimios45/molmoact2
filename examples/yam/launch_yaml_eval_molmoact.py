@@ -124,9 +124,16 @@ def _build_env(
     cam_server_cfg = ((left_cfg.get("eval") or {}).get("camera_server") or {})
     use_server = bool(cam_server_cfg.get("enabled", False))
 
+    # --no-policy (VR launcher) validates teleop/state-machine only — no policy
+    # means no observation images are needed, so skip camera setup entirely
+    # (no camera server, no in-process RealSense open).
+    skip_cameras = bool(getattr(args, "no_policy", False))
+
     camera_dict = None
     camera_client = None
-    if use_server:
+    if skip_cameras:
+        print("[eval] --no-policy: skipping all camera setup (robot-state only).")
+    elif use_server:
         endpoint = str(cam_server_cfg.get("endpoint", "tcp://127.0.0.1:5555"))
         timeout_ms = int(cam_server_cfg.get("request_timeout_ms", 500))
         max_age = cam_server_cfg.get("max_frame_age_sec", 0.5)
@@ -152,7 +159,14 @@ def _build_env(
             "right_camera": RealSenseCamera(camera_cfg["right_camera"]["device_id"]),
         }
 
+    # --sim (VR launcher only; harmless via getattr for the base launcher):
+    # force the robot(s) into i2rt MuJoCo sim mode by injecting sim=True into
+    # the _target_ kwargs, so no CAN/hardware is touched.
+    force_sim = bool(getattr(args, "sim", False))
+
     left_robot_cfg = left_cfg["robot"]
+    if force_sim:
+        left_robot_cfg["sim"] = True
     if isinstance(left_robot_cfg.get("config"), str):
         left_robot_cfg["config"] = OmegaConf.to_container(
             OmegaConf.load(left_robot_cfg["config"]), resolve=True
@@ -161,6 +175,8 @@ def _build_env(
 
     if bimanual:
         right_robot_cfg = right_cfg["robot"]
+        if force_sim:
+            right_robot_cfg["sim"] = True
         if isinstance(right_robot_cfg.get("config"), str):
             right_robot_cfg["config"] = OmegaConf.to_container(
                 OmegaConf.load(right_robot_cfg["config"]), resolve=True

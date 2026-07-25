@@ -9,10 +9,15 @@ from i2rt.robots.utils import GripperType
 class YAMRobot(Robot):
     """A class representing a simulated YAM robot."""
 
-    def __init__(self, channel="can0"):
+    def __init__(self, channel="can0", sim=False):
         from i2rt.robots.get_robot import get_yam_robot
 
-        self.robot = get_yam_robot(channel=channel, gripper_type=GripperType.LINEAR_4310)
+        # sim=True returns an i2rt MuJoCo SimRobot (no CAN / no hardware);
+        # `channel` is ignored in that case. Same switch record_bi_yam.py uses.
+        self.sim = sim
+        self.robot = get_yam_robot(
+            channel=channel, gripper_type=GripperType.LINEAR_4310, sim=sim
+        )
 
         # YAM has 7 joints (6 arm joints + 1 gripper)
         self._joint_names = [
