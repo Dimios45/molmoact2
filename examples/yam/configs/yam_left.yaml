@@ -4,20 +4,23 @@
 # right-arm robot block.
 
 # 3 RealSense cameras, in the order MolmoAct2-BimanualYAM was trained on.
-# Replace the device_ids with your own serials (`rs-enumerate-devices`).
+# Serials for this NUC (yambox-GEM12), read from the RealSense by-id paths /
+# vr-teleop-kit/cams.env. front_camera plays the trained "top" role.
 sensors:
   cameras:
     left_camera:
-      device_id: "<left_camera_serial>"
+      device_id: "254623070863"
     front_camera:
-      device_id: "<front_camera_serial>"
+      device_id: "254623070531"
     right_camera:
-      device_id: "<right_camera_serial>"
+      device_id: "254623070417"
 
 # Left YAM arm. `channel` is the CAN interface name from `ip link show`.
+# This NUC exposes can0 (left) / can1 (right), matching vr-teleop-kit's
+# teleop_bi_yam defaults.
 robot:
   _target_: gello_min.yam.YAMRobot
-  channel: can_left
+  channel: can0
 
 # Only `start_joints` is used by eval (the arm interpolates here between
 # rollouts). 7-D: 6 arm joints + 1 gripper.
@@ -59,9 +62,11 @@ eval:
   mode: server
 
   # Used when mode == server. Accepts a full URL, a bare host:port, or an
-  # ngrok hostname; "/act" is appended automatically. Defaults to the local
-  # server's default port if omitted.
-  molmoact_server: "127.0.0.1:8202"
+  # ngrok hostname; "/act" is appended automatically.
+  # The 4090 GPU box's address is supplied via the MOLMOACT_SERVER env var
+  # (set once in run/nuc.env, sourced by the orchestrator). The literal
+  # fallback here is only used if that var is unset.
+  molmoact_server: ${oc.env:MOLMOACT_SERVER,192.168.0.136:8202}
 
   # Used when mode == local. Needs transformers (+ huggingface_hub, PIL,
   # accelerate, safetensors). bf16 needs ~10-14 GB VRAM; fp32 ~26 GB.

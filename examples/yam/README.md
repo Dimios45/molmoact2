@@ -163,21 +163,59 @@ issued — no stale action chunk is replayed).
 
 ### Install (once, on the YAM NUC)
 
+A dedicated client venv (kept separate from the server's uv `.venv` and from
+vr-teleop-kit's relay venv, whose `[relay]` extras clash):
+
 ```bash
-pip install -r examples/yam/requirements.txt      # unchanged base deps
-pip install -e /path/to/vr-teleop-kit             # bare package; see requirements-vr.txt
+examples/yam/run/setup_client_env.sh
 ```
+
+This creates `examples/yam/.venv` and installs `requirements.txt` (torch CPU
+wheels — the NUC has no GPU), bare `vr-teleop-kit`, and `i2rt`. Override the
+checkout locations with `VR_KIT=` / `I2RT=` if they aren't at
+`/home/yambox/{vr-teleop-kit,i2rt}`. The relay itself lives in the
+vr-teleop-kit venv (`pip install -e "/path/to/vr-teleop-kit[relay]"`).
 
 ### Topology
 
-- **4090 GPU box** — `host_server_yam.py`, unchanged.
-- **YAM NUC** — camera server, the `vr-teleop-relay` (new), and
-  `launch_yaml_eval_molmoact_vr.py` (new).
+- **4090 GPU box** — `host_server_yam.py` (`examples/yam/run/start_server.sh`).
+- **YAM NUC** — camera server, the `vr-teleop-relay`, and
+  `launch_yaml_eval_molmoact_vr.py`, all brought up together by
+  `examples/yam/run/start_nuc.sh`.
 - **Meta Quest** — browser loads the relay's WebXR page over LAN.
 
-### Run a session
+> **Camera ownership:** the molmoact2 camera server owns the 3 RealSense
+> cameras and both the policy and the on-NUC cv2 viewer read from it. The
+> relay lazy-opens cameras only on an in-VR WebRTC request, so leave the
+> in-VR camera panels off — otherwise it collides with the camera server for
+> the same USB devices. The operator watches the scene via the `YAM Eval`
+> cv2 window (and Quest passthrough / direct line of sight).
 
-Three terminals/tmux panes on the NUC:
+### One-command bring-up (recommended)
+
+Edit `examples/yam/run/nuc.env` once — set `MOLMOACT_SERVER` to the 4090
+box's LAN address (the rest is prefilled for this NUC) — then:
+
+```bash
+# On the 4090 GPU box:
+examples/yam/run/start_server.sh                 # MolmoAct2-BimanualYAM on :8202
+
+# On the YAM NUC (camera server + relay + eval launcher, in one tmux session):
+examples/yam/run/start_nuc.sh                    # add -d to start detached
+```
+
+`start_nuc.sh` starts the camera server and relay first, waits until both are
+listening (ZMQ :5555 and HTTPS :8443), then launches the VR eval. Tear it all
+down (arms parked first) with `examples/yam/run/stop_nuc.sh`.
+
+On the **Quest headset:** browser → `https://192.168.0.180:8443/`, accept the
+self-signed-cert warning, enter VR, run the wrist-calibration ritual, then
+operate as described above.
+
+### Manual bring-up (three panes)
+
+Equivalent to `start_nuc.sh`, if you prefer separate panes. Three
+terminals/tmux panes on the NUC:
 
 **Pane A — camera server** (unchanged):
 
