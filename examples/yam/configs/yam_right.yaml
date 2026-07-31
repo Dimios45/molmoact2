@@ -8,8 +8,12 @@ robot:
   _target_: gello_min.yam.YAMRobot
   channel: can1
 
+# All-zero arm joints is the YAM home pose (matches vr-teleop-kit's rest pose,
+# which every teleop/record session ramps to). The trailing element is the
+# gripper in i2rt convention (0 = closed, 1 = open); ramp_to_rest always homes
+# with the gripper OPEN, so both arms use 1.0 here.
 agent:
-  start_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  start_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 hz: 30
 max_steps: 1000
