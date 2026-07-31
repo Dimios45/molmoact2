@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Any, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 import torch
@@ -151,8 +151,21 @@ class Args:
     right_config_path: Optional[str] = None
     """Path to the right arm configuration YAML file (for bimanual operation)."""
 
-    num_rollouts: Annotated[int, tyro.conf.arg(aliases=("-n",))] = 1
-    """How many rollouts to run in this session."""
+    num_episodes: Annotated[int, tyro.conf.arg(aliases=("-n",))] = 1
+    """How many episodes (rollouts) to run in this session."""
+
+    episode_time_s: float = 0.0
+    """Wall-clock limit for a single episode, in seconds. 0 = no limit (run
+    until a cv2 keypress or the config's max_steps). Time spent paused for a
+    human correction does NOT count against it — only autonomous policy time
+    does, so a long intervention cannot time the episode out."""
+
+    transport: Literal["jpeg", "raw"] = "jpeg"
+    """Wire format for camera frames. 'jpeg' (q95) measured 0.22 s per
+    inference on this Wi-Fi rig vs 0.51 s for 'raw'."""
+
+    jpeg_quality: int = 95
+    """JPEG quality when --transport jpeg."""
 
     ws_url: str = "ws://127.0.0.1:8443/ws"
     """WebSocket URL of the vr-teleop-relay (use wss:// if the relay serves TLS)."""
@@ -190,8 +203,8 @@ class Args:
     teleop. Auto-enabled by --sim; harmless (extra WS traffic) on hardware."""
 
     require_confirm: bool = True
-    """On hardware (not --sim), require typing GO before any arm motion. Set
-    False only for unattended runs you have separately made safe."""
+    """On hardware (not --sim), require one Space key before any arm motion.
+    Set False only for unattended runs you have separately made safe."""
 
     ik: VrIkOverrides = field(default_factory=VrIkOverrides)
 
@@ -331,6 +344,7 @@ def run_one_rollout_vr(
     teleop_period_s: float,
     max_joint_step_rad: float = 0.0,
     viewer_publish: bool = False,
+    episode_time_s: float = 0.0,
 ) -> RolloutOutcome:
     """Execute one rollout with a pause/teleoperate/resume state machine.
 
@@ -353,6 +367,10 @@ def run_one_rollout_vr(
     total_policy_steps = 0
     mode = "policy"
     last_pause_btn = False
+    # Only autonomous policy time counts against --episode-time-s. Time the
+    # operator spends paused correcting the arm is deliberately free, so a long
+    # intervention can never time the episode out mid-correction.
+    policy_time_s = 0.0
 
     while total_policy_steps < max_steps:
         pause_btn = teleop.is_pause_pressed()
@@ -409,6 +427,13 @@ def run_one_rollout_vr(
             continue
 
         # ---- mode == "policy" ----
+        if episode_time_s > 0 and policy_time_s >= episode_time_s:
+            logger.info(
+                "[vr] episode time budget reached (%.1fs of autonomous policy)", policy_time_s
+            )
+            return RolloutOutcome(end_reason="timeout", last_step=total_policy_steps)
+        tick_t0 = time.perf_counter()
+
         if action_chunk is None:
             obs_for_policy = env.get_obs()
             input_dict = policy.prepare_input(obs_for_policy, instruction)
@@ -467,6 +492,7 @@ def run_one_rollout_vr(
 
         chunk_offset += 1
         total_policy_steps += 1
+        policy_time_s += time.perf_counter() - tick_t0
         if chunk_offset >= chunk_size:
             action_chunk = None  # next tick fetches a fresh chunk; offset resets to 0
 
@@ -489,6 +515,7 @@ def run_session_vr(
     teleop_period_s: float,
     max_joint_step_rad: float = 0.0,
     viewer_publish: bool = False,
+    episode_time_s: float = 0.0,
 ) -> None:
     """Drive ``num_rollouts`` rollouts with VR pause/teleop/resume; convert the
     labeled set to LeRobot at the end. Catches ``KeyboardInterrupt`` so an
@@ -545,6 +572,7 @@ def run_session_vr(
                 teleop_period_s=teleop_period_s,
                 max_joint_step_rad=max_joint_step_rad,
                 viewer_publish=viewer_publish,
+                episode_time_s=episode_time_s,
             )
 
             saver.flush()
@@ -616,22 +644,41 @@ def _convert_if_any(
 
 
 def _confirm_hardware_motion(sim: bool, require_confirm: bool) -> None:
-    """Block until the operator explicitly authorizes motion on real hardware.
-    No-op in --sim or when --require-confirm is disabled. Aborting here exits
-    before ``_motion_armed`` is set, so nothing is ever commanded."""
+    """Require one Space key before motion on real hardware.
+
+    The key is read in cbreak mode, so Space starts immediately without
+    requiring Enter. Any other key, EOF, or an unavailable terminal aborts
+    before ``_motion_armed`` is set.
+    """
     if sim or not require_confirm:
         return
+    import sys
+    import termios
+    import tty
+
     print("\n" + "=" * 66)
     print(" HARDWARE MODE — the arms are about to MOVE: first to the start")
     print(" pose, then under policy control. Clear the workspace and keep a")
     print(" hand on the e-stop. Validate in --sim first if you haven't.")
     print("=" * 66)
+    print(" Press SPACE to start; any other key aborts.", flush=True)
+    key = ""
     try:
-        resp = input(" Type GO then Enter to allow motion (anything else aborts): ").strip()
-    except EOFError:
-        resp = ""
-    if resp != "GO":
-        raise SystemExit("Aborted before any motion (no 'GO').")
+        if sys.stdin.isatty():
+            fd = sys.stdin.fileno()
+            old_settings = termios.tcgetattr(fd)
+            try:
+                tty.setcbreak(fd)
+                key = sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        else:
+            key = sys.stdin.read(1)
+    except (EOFError, OSError, termios.error):
+        key = ""
+    if key != " ":
+        raise SystemExit("Aborted before any motion (Space not pressed).")
+    print("Space accepted — starting.")
 
 
 def run_teleop_only(
@@ -667,8 +714,8 @@ def main() -> None:
     atexit.register(_park_robot)
 
     args = tyro.cli(Args)
-    if args.num_rollouts < 1:
-        raise SystemExit("--num_rollouts must be >= 1")
+    if args.num_episodes < 1:
+        raise SystemExit("--num-episodes must be >= 1")
 
     env, left_cfg, right_cfg, bimanual = _build_env(args)
 
@@ -730,7 +777,10 @@ def main() -> None:
     if mode == "local":
         policy = MolmoActLocal(**(eval_cfg.get("local") or {}))
     elif mode == "server":
-        policy = MolmoAct(server=eval_cfg.get("molmoact_server"))
+        policy = MolmoAct(
+            server=eval_cfg.get("molmoact_server"),
+            jpeg_quality=args.jpeg_quality if args.transport == "jpeg" else 0,
+        )
     else:
         raise SystemExit(f"eval.mode must be 'server' or 'local', got {mode!r}")
 
@@ -748,11 +798,12 @@ def main() -> None:
         left_cfg=left_cfg,
         right_cfg=right_cfg,
         bimanual=bimanual,
-        num_rollouts=args.num_rollouts,
+        num_rollouts=args.num_episodes,
         teleop=teleop,
         teleop_period_s=teleop_period_s,
         max_joint_step_rad=args.max_joint_step_rad,
         viewer_publish=viewer_publish,
+        episode_time_s=args.episode_time_s,
     )
 
 

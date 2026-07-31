@@ -58,3 +58,6 @@ sim_eval/outputs/
 # Scratch / duplicates
 *.tmp
 * copy.*
+
+# MuJoCo writes this next to the CWD on sim runs
+MUJOCO_LOG.TXT

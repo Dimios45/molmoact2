@@ -38,7 +38,7 @@ max_steps: 1000   # per-rollout timeout in control steps
 storage:
   base_dir: "./yam_eval_runs"
   task_directory: "session"
-  language_instruction: "pick up the object"
+  language_instruction: "fold the towel"
   saver_max_workers: 2
   png_compress_level: 1
 
@@ -56,7 +56,7 @@ lerobot:
 
 # Eval session configuration (consumed by launch_yaml_eval_molmoact.py).
 eval:
-  live_view_enabled: true     # show the 3-pane cv2 window during rollouts
+  live_view_enabled: false     # show the 3-pane cv2 window during rollouts
 
   # How inference runs:
   #   server -> POST observations to a running host_server_yam.py (default)
@@ -68,7 +68,7 @@ eval:
   # The 4090 GPU box's address is supplied via the MOLMOACT_SERVER env var
   # (set once in run/nuc.env, sourced by the orchestrator). The literal
   # fallback here is only used if that var is unset.
-  molmoact_server: ${oc.env:MOLMOACT_SERVER,192.168.0.136:8202}
+  molmoact_server: ${oc.env:MOLMOACT_SERVER,192.168.0.172:8202}
 
   # Used when mode == local. Needs transformers (+ huggingface_hub, PIL,
   # accelerate, safetensors). bf16 needs ~10-14 GB VRAM; fp32 ~26 GB.

@@ -15,6 +15,7 @@ from an observation:
 from __future__ import annotations
 
 import logging
+import io
 import os
 import threading
 import time
@@ -57,6 +58,43 @@ STATE_DIM = 14
 DEFAULT_NUM_STEPS = 10
 
 
+def _maybe_jpeg(arr: Any, quality: int) -> Any:
+    """Return ``arr`` JPEG-encoded as a 1-D uint8 array, or unchanged if
+    ``quality <= 0``.
+
+    json_numpy base64s ndarrays natively, so a 1-D uint8 array of JPEG bytes
+    rides the existing wire format with no new payload keys. The server's
+    ``_to_pil`` treats 1-D uint8 as an encoded image. Anything that isn't a
+    plain HxWx3 frame is passed through untouched.
+    """
+    if quality <= 0:
+        return arr
+    a = np.asarray(arr)
+    if a.ndim != 3 or a.shape[2] != 3:
+        return arr
+    if a.dtype != np.uint8:
+        a = np.clip(a, 0, 255).astype(np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(a, mode="RGB").save(buf, format="JPEG", quality=quality)
+    return np.frombuffer(buf.getvalue(), dtype=np.uint8)
+
+
+def _validate_actions(actions: Any, expected_dim: int = 14) -> np.ndarray:
+    """Reject malformed action chunks before they can reach the arm.
+
+    Guards the failure mode where a server error or numerical blow-up returns
+    NaNs/garbage that would otherwise be commanded straight to the motors.
+    """
+    a = np.asarray(actions, dtype=np.float32)
+    if a.ndim != 2 or a.shape[1] != expected_dim:
+        raise ValueError(f"/act returned actions of shape {a.shape}; expected (N, {expected_dim})")
+    if a.shape[0] == 0:
+        raise ValueError("/act returned an empty action chunk")
+    if not np.isfinite(a).all():
+        raise ValueError("/act returned non-finite actions (NaN/Inf)")
+    return a
+
+
 def _normalize_server_url(server: Optional[str]) -> str:
     """Accept ngrok URLs (``https://...``), bare IPs (``10.0.0.5``), or
     ``host:port`` strings, and return a full ``http(s)://host[:port]/act`` URL.
@@ -74,16 +112,63 @@ def _normalize_server_url(server: Optional[str]) -> str:
 
 
 class MolmoAct(PolicyBase):
-    def __init__(self, server: Optional[str] = None):
+    """HTTP client for ``host_server_yam.py``'s ``/act`` endpoint.
+
+    Two transport optimizations matter on a Wi-Fi link, where 3 raw 360x640
+    frames are ~2.8 MB of base64 per request:
+
+    * ``jpeg_quality`` (default 85, ``0`` disables) encodes each frame as JPEG
+      and ships it as a 1-D uint8 array, which the server's ``_to_pil``
+      decodes. ~25x less payload. Requires a server new enough to decode 1-D
+      arrays; set ``MOLMOACT_JPEG=0`` to fall back to raw frames.
+    * A persistent :class:`requests.Session` keeps one TCP connection alive
+      across calls instead of paying a handshake per inference (costly when
+      RTT is tens of ms).
+
+    Overridable from the environment so the transport can be A/B'd without
+    editing configs: ``MOLMOACT_JPEG`` (quality, 0=raw).
+    """
+
+    def __init__(
+        self,
+        server: Optional[str] = None,
+        jpeg_quality: Optional[int] = None,
+        cuda_graph: Optional[bool] = None,
+    ):
         self.logger = get_molmoact_logger()
         self.url = _normalize_server_url(server)
         self.multi_views = True
         self.action_horizon = 25
 
+        # Request CUDA-graph capture per call. Measured 0.31s -> 0.18s of GPU
+        # time, and the payload flag works even when the server was started
+        # without --cuda-graph, so the fast path does not depend on how the
+        # operator launched it. Safe because the server serializes
+        # predict_action behind a lock (graphs are not concurrency-safe).
+        # MOLMOACT_CUDA_GRAPH=0 disables.
+        if cuda_graph is None:
+            cuda_graph = os.environ.get("MOLMOACT_CUDA_GRAPH", "1") not in ("0", "false", "False")
+        self.cuda_graph = bool(cuda_graph)
+
+        if jpeg_quality is None:
+            # q95 measured the same wall-clock as q85 (0.215s vs 0.205s, within
+            # jitter) while keeping more image fidelity, so default high: the
+            # transport is no longer the bottleneck, and compression artifacts
+            # are a policy-accuracy risk not worth taking for ~10 ms.
+            jpeg_quality = int(os.environ.get("MOLMOACT_JPEG", "95"))
+        self.jpeg_quality = int(jpeg_quality)
+        # Keep-alive: one connection reused for every /act call.
+        self.session = requests.Session()
+
         # Log configuration
         self.logger.info(f"MolmoAct initialized with URL: {self.url}")
         self.logger.info(f"Multi-views enabled: {self.multi_views}")
         self.logger.info(f"Action horizon: {self.action_horizon}")
+        self.logger.info(
+            "Transport: keep-alive session, "
+            + (f"JPEG q={self.jpeg_quality}" if self.jpeg_quality > 0 else "raw frames")
+            + f", cuda_graph={self.cuda_graph}"
+        )
 
     def get_action_horizon(self):
         return self.action_horizon
@@ -202,15 +287,19 @@ class MolmoAct(PolicyBase):
                 self.logger.info(f"Front image shape: {front_img_np.shape}")
                 self.logger.info(f"Right image shape: {right_img_np.shape}")
 
-                # Prepare the payload with the image and instruction from the script
+                # Prepare the payload with the image and instruction from the script.
+                # Frames are JPEG-encoded when self.jpeg_quality > 0 (see
+                # _maybe_jpeg): ~25x less payload, which dominates latency on Wi-Fi.
+                q = self.jpeg_quality
                 payload = {
-                    "left_cam": left_img_np,
-                    "top_cam": front_img_np,
-                    "right_cam": right_img_np,
+                    "left_cam": _maybe_jpeg(left_img_np, q),
+                    "top_cam": _maybe_jpeg(front_img_np, q),
+                    "right_cam": _maybe_jpeg(right_img_np, q),
                     "timestamp": time.time(), # add timestamp for debugging
                     "instruction": instruction,
                     "state": state,
-                    "normalization_tag": "yam_dual_molmoact2"
+                    "normalization_tag": "yam_dual_molmoact2",
+                    "enable_cuda_graph": self.cuda_graph,
                 }
 
             self.logger.info("Preparing HTTP request")
@@ -224,7 +313,7 @@ class MolmoAct(PolicyBase):
 
             # Send request
             start_time = time.time()
-            response = requests.post(server_url, headers=headers, data=serialized_payload)
+            response = self.session.post(server_url, headers=headers, data=serialized_payload)
             request_time = time.time() - start_time
 
             self.logger.info(f"HTTP request completed in {request_time:.3f}s")
@@ -241,6 +330,17 @@ class MolmoAct(PolicyBase):
             response_data = json_numpy.loads(response.text)
             parse_time = time.time() - start_time
             self.logger.info(f"Response parsed in {parse_time:.3f}s")
+
+            # Validate before anything can be commanded to the arm: a server
+            # error or numerical blow-up must not reach the motors as NaNs.
+            if isinstance(response_data, dict) and "actions" in response_data:
+                response_data["actions"] = _validate_actions(response_data["actions"])
+                if (server_dt := response_data.get("dt_ms")) is not None:
+                    self.logger.info(
+                        f"Server compute {float(server_dt) / 1000.0:.3f}s of "
+                        f"{request_time:.3f}s round trip "
+                        f"(transport {request_time - float(server_dt) / 1000.0:.3f}s)"
+                    )
 
             self.logger.info("Server request completed successfully")
             return response_data

@@ -32,6 +32,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import os
 import threading
@@ -221,8 +222,19 @@ def _to_pil(arr: Any) -> Image.Image:
     if isinstance(arr, Image.Image):
         return arr.convert("RGB")
     a = np.asarray(arr)
+    # Compressed transport: a 1-D uint8 array is an encoded image (JPEG/PNG)
+    # rather than a raw frame. json_numpy base64s ndarrays natively, so the
+    # client can send `np.frombuffer(jpeg_bytes, np.uint8)` with no new payload
+    # keys and no wire-format change. Raw HxWx3 frames still work unchanged, so
+    # an older client talking to this server is unaffected.
+    # Motivation: 3 raw 360x640 frames are ~2.8 MB of base64 per request, which
+    # dominates latency over Wi-Fi; JPEG cuts that by ~25x.
+    if a.ndim == 1:
+        if a.dtype != np.uint8:
+            a = a.astype(np.uint8)
+        return Image.open(io.BytesIO(a.tobytes())).convert("RGB")
     if a.ndim != 3 or a.shape[2] != 3:
-        raise ValueError(f"image must be HxWx3, got shape {a.shape}")
+        raise ValueError(f"image must be HxWx3 (raw) or 1-D uint8 (encoded), got shape {a.shape}")
     if a.dtype != np.uint8:
         a = np.clip(a, 0, 255).astype(np.uint8)
     return Image.fromarray(a, mode="RGB")
