@@ -49,6 +49,28 @@ MolmoAct2 is Ai2's open family of action reasoning models for robot control and 
 - **[2026/05/05] 🔥 [MolmoAct2]([https://huggingface.co/collections/allenai/molmoact-689697591a3936fba38174d7](https://allenai.org/blog/molmoact2))** has been released!
 
 
+## This fork: a complete Bimanual YAM client
+
+Upstream ships the inference **server**. This fork adds the **robot-side client**
+that drives a real bimanual YAM against it, in two forms:
+
+| | |
+|---|---|
+| `examples/yam/run/run_inference.sh` | autonomous rollouts, live 3-camera view, chunk prefetch |
+| `examples/yam/run/run_hitl.sh` | the same loop with a Meta Quest operator able to pause, correct and resume (DAgger-style) |
+
+Also included: hardware diagnostics (per-motor fault codes, CAN-channel
+identification), transport benchmarks, and safety layers (motion confirmation,
+per-step joint clamp, validated action chunks, parked shutdown).
+
+`vr-teleop-kit` is vendored at `third_party/vr-teleop-kit/`, so no second
+checkout is needed. The only external dependencies are the `i2rt` driver, the
+checkpoint, and `adb` for the Quest USB tunnel.
+
+**Start here: [`examples/yam/README.md`](examples/yam/README.md)** for setup,
+runbooks, configuration, troubleshooting and known issues.
+
+
 ## Intel XPU Support
 
 MolmoAct2 inference has been validated on Intel XPU (Intel GPUs) and runs **without any code changes** to this repository. Install a PyTorch build with Intel XPU support and select the `xpu` device at runtime.
@@ -131,6 +153,9 @@ All required components can be purchased using this [Bimanual YAM parts list](ht
 Implementation code for setting up, data collection, and inference for Bimanual YAM is [here](https://github.com/williamtsai726/YAM)
 
 Standardize evaluation implementation for zero-shot by Cortex AI [here](https://gist.github.com/SuveenE/6bc2b822ac44807565729c2b0ebb1cb2)
+
+This fork ships a ready-to-run client for this embodiment, including a Meta
+Quest human-in-the-loop mode: see [`examples/yam/README.md`](examples/yam/README.md).
 
 ### Franka Setup
 

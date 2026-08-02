@@ -4,17 +4,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repo scope
 
-This is the MolmoAct2 release repo. The tracked code under this working directory is:
+This is a fork of the MolmoAct2 release repo. Upstream provides the inference servers; this fork adds a complete robot-side client for the bimanual YAM.
 
-- `examples/droid/host_server_droid.py` — FastAPI inference server for `allenai/MolmoAct2-DROID` (2 cams, 8-D state, `norm_tag="franka_droid"`, default port 8000).
-- `examples/yam/host_server_yam.py` — same shape, but for `allenai/MolmoAct2-BimanualYAM` (3 cams `[top, left, right]`, 14-D state, `norm_tag="yam_dual_molmoact2"`, default port 8202).
+**Servers** (upstream, run on the GPU box):
+
+- `examples/droid/host_server_droid.py` — FastAPI server for `allenai/MolmoAct2-DROID` (2 cams, 8-D state, `norm_tag="franka_droid"`, port 8000).
+- `examples/yam/host_server_yam.py` — same shape for `allenai/MolmoAct2-BimanualYAM` (3 cams `[top, left, right]`, 14-D state, `norm_tag="yam_dual_molmoact2"`, port 8202).
+
+**YAM client** (this fork's work, runs on the NUC wired to the arms). `examples/yam/README.md` is the operational doc and is kept current; read it before changing anything here.
+
+- `examples/yam/launch_molmoact_inference.py` — autonomous rollouts with action-chunk prefetch.
+- `examples/yam/launch_yaml_eval_molmoact_vr.py` — the same loop with Meta Quest pause/teleoperate/resume.
+- `examples/yam/launch_yaml_eval_molmoact.py` — the original upstream launcher, kept because both of the above import `_build_env` from it.
+- `examples/yam/run/` — entry-point scripts (`start_server.sh`, `run_inference.sh`, `run_hitl.sh`, `setup_client_env.sh`) and hardware tools (`arm_health.py`, `whoami_arm.py`, `bench_*.py`, `button_probe.py`).
+- `third_party/vr-teleop-kit/` — vendored verbatim from vovw/vr-teleop-kit, Apache 2.0. **Do not edit in place**; fix upstream and re-vendor per its `VENDORED.md`.
 
 Untracked but kept locally:
 
-- `logs/inference_script.py` — DROID Polymetis client bridge that talks to `host_server_droid.py` from the NUC driving a Franka. Not tracked in this branch; treat it as the reference wire-format consumer for DROID.
-- `README copy.md` — local snapshot of the pre-cloud-merge README, kept for diff purposes.
+- `logs/inference_script.py` — DROID Polymetis client bridge; the reference wire-format consumer for DROID.
 
-The rest of MolmoAct2 (training, fine-tuning, eval) is "coming soon" per the README. The `lerobot/` directory is a submodule (`allenai/lerobot-molmoact2`); evaluation work (e.g. LIBERO replication) happens in there and uses its own README/tooling.
+The `lerobot/` directory is a submodule (`allenai/lerobot-molmoact2`). Note it also shadows the real `lerobot` package as a namespace package, so `importlib.util.find_spec("lerobot")` reports it present even when it is not installed — catch `ImportError` instead.
 
 ## Environment
 
@@ -37,7 +46,18 @@ curl http://<host>:8202/act                                                # YAM
 
 Useful server flags: `--dtype {bfloat16,float16,float32}` (default bf16; fp32 needs ~96 GB VRAM), `--device cuda:0`, `--cuda-graph` (~2× faster action expert, +~2 GB VRAM, not safe under concurrent calls), `--no-warmup`.
 
-There is no test suite or linter wired up in this repo.
+YAM client (its own venv at `examples/yam/.venv`, **not** the repo's `uv` env — it needs `pyrealsense2`, `i2rt` and CPU torch):
+
+```bash
+examples/yam/run/setup_client_env.sh                                   # build both venvs (client + relay)
+SIM=1 examples/yam/run/run_inference.sh                                # sim: no CAN, no arms
+EPISODES=5 EPISODE_TIME=300 examples/yam/run/run_inference.sh          # autonomous on hardware
+EPISODES=3 EPISODE_TIME=180 examples/yam/run/run_hitl.sh               # Quest human-in-the-loop
+examples/yam/.venv/bin/python examples/yam/run/arm_health.py           # per-motor faults/current/temps
+examples/yam/.venv/bin/python examples/yam/run/whoami_arm.py --channel can0   # which arm is on a channel
+```
+
+There is no test suite or linter wired up in this repo. Validate changes to the YAM client in sim (`SIM=1`) before hardware; the i2rt MuJoCo backend needs no CAN and no arms.
 
 ## Wire protocol (`/act`)
 
@@ -79,3 +99,12 @@ The MolmoAct2 checkpoints were not released with `bfloat16` or local-snapshot lo
 - `predict_action`'s mode kwarg differs across checkpoints: the DROID revision uses `action_mode="continuous"` (defaulted), the YAM revision uses `inference_action_mode="continuous"` (required, no default). Each server must use its checkpoint's name — copying the call site verbatim between embodiments will TypeError at warmup.
 - Don't edit the cached `modeling_molmoact2.py` directly — extend `_patch_modeling_for_bf16` so the change survives a cache rebuild. The two textual needles only match the DROID snapshot revision: on DROID, `patched_bf16_dtype` no longer matches but `patched_bf16_to_array` still applies; on YAM, both are already fixed upstream and warn "needle not found" — bf16 inference works regardless. Keep the patch code in place so re-downloads of older snapshots still work.
 - `logs/inference_script.py` is the DROID Polymetis client bridge (untracked in this branch). It depends on `pyzed.sl`, `cv2`, `requests`, `json_numpy`, and optionally `pandas` for Excel logging — don't introduce server-only deps into it, and don't assume future contributors will have the file.
+
+### YAM client
+
+- **Never change arm motion behaviour as a silent default.** Speed and safety are coupled in non-obvious ways: the sub-step interpolation in `_clamped_step` is what bounds joint speed to ~0.3 rad/s, so "fixing" the control rate to a true 30 Hz raises the ceiling to ~9 rad/s. That was tried, was dangerous on hardware, and was reverted (see the README's Known issues). Anything of that kind belongs behind an opt-in flag, validated in sim.
+- **Hardware truth beats config labels.** `can0` is the physical *right* arm on this rig, the opposite of i2rt's defaults, and the mismatch mirrored every state and action for a long time before it was found. Confirm with `run/whoami_arm.py` rather than trusting a name.
+- **`agent.start_joints` is the checkpoint's `state_stats.q50`**, not a pose someone liked. All-zeros is below the 1st percentile of the training distribution and the policy goes nearly inert there. `agent.park_joints` (all zeros) is the separate shutdown pose.
+- **cv2 here is a Qt5 build that calls `abort()` when it cannot reach a display**, killing the process mid-rollout and leaving the arms wherever they were. Guard any new window with `_display_available()`.
+- **i2rt's control thread is non-daemon and only stops inside `close()`.** `threading._shutdown()` joins it *before* `atexit` runs, so cleanup must happen explicitly at the end of `main()`, and the leave-energized path exits via `os._exit(0)`.
+- The launchers must keep working headless and in sim: `SIM=1` is the only pre-hardware test available.

@@ -1,313 +1,298 @@
 # Bimanual YAM — MolmoAct2 closed-loop eval
 
-This directory holds the **robot/client side** of MolmoAct2 on a bimanual YAM
-setup. The inference **server** (`host_server_yam.py`) loads the
-[`allenai/MolmoAct2-BimanualYAM`](https://huggingface.co/allenai/MolmoAct2-BimanualYAM)
-checkpoint and serves actions over HTTP; the eval launcher here drives the two
-YAM arms, captures the 3-camera observation, queries a policy, executes the
-returned action chunk, records each rollout, and (optionally) converts a
-labeled session into a LeRobot v3.0 dataset.
+Run the [`allenai/MolmoAct2-BimanualYAM`](https://huggingface.co/allenai/MolmoAct2-BimanualYAM)
+policy on a pair of real I2RT YAM arms, either fully autonomously or with a Meta
+Quest operator able to pause, correct, and hand control back (DAgger-style).
 
-It is vendored and trimmed from the reference YAM implementation at
-<https://github.com/williamtsai726/YAM> — only the eval-relevant pieces are
-kept (teleop, data collection, and the Gello leader-arm code are omitted).
+Everything needed is in this repo: `vr-teleop-kit` is vendored at
+`third_party/vr-teleop-kit/`. The only external pieces are the `i2rt` driver,
+the checkpoint, and `adb`.
 
-> Hardware-coupled example: it talks to real YAM arms over CAN (via `i2rt`) and
-> Intel RealSense cameras. It is meant to run on the workstation wired to the
-> robot, not in the dependency-light server environment.
+```
+┌─────────────────┐        /act over HTTP        ┌──────────────────────┐
+│  GPU box        │◀─────────────────────────────│  YAM NUC             │
+│  host_server_   │   3 JPEG frames + 14-D state │  camera server (ZMQ) │
+│  yam.py :8202   │─────────────────────────────▶│  policy loop         │
+└─────────────────┘   30 actions + dt_ms         │  vr-teleop relay     │
+                                                 └──────────┬───────────┘
+                                          CAN ┌─────────────┴────┐ USB (adb reverse)
+                                              ▼                  ▼
+                                     ┌────────────────┐   ┌────────────┐
+                                     │ 2× YAM arms    │   │ Meta Quest │
+                                     │ 3× RealSense   │   │  (HITL)    │
+                                     └────────────────┘   └────────────┘
+```
+
+## Quick start
+
+Two commands. The GPU box first:
+
+```bash
+bash examples/yam/run/start_server.sh                      # on the GPU box
+```
+
+Then, from a **normal terminal** on the NUC (not tmux — see Troubleshooting):
+
+```bash
+EPISODES=5 EPISODE_TIME=300 examples/yam/run/run_inference.sh    # autonomous
+EPISODES=3 EPISODE_TIME=180 examples/yam/run/run_hitl.sh         # with the Quest
+```
+
+Each client script starts everything it needs (camera server, and for HITL the
+relay and USB tunnel) and tears it all down on exit.
+
+## Setup, once per machine
+
+**NUC (client).** Builds two venvs: the eval client, and a separate one for the
+relay whose `[relay]` extras (aiortc, av, opencv-headless) would otherwise sit
+next to `pyrealsense2` and `torch` for no benefit.
+
+```bash
+examples/yam/run/setup_client_env.sh
+sudo apt install adb        # only for the Quest USB tunnel
+```
+
+Override `I2RT=` if the `i2rt` clone is not at `/home/yambox/i2rt`, or `VR_KIT=`
+to build against an external vr-teleop-kit checkout instead of the vendored one.
+
+**GPU box (server).** Needs the repo and an environment with `torch` and
+`transformers`; see the top-level README. Point the NUC at it by setting
+`MOLMOACT_SERVER` in `examples/yam/run/nuc.env`.
+
+**Hardware.** Both arms powered and e-stop released, CAN up (`ip link show`),
+3 RealSense cameras on USB 3.
+
+## The two client scripts
+
+Both take the same knobs as environment variables:
+
+| variable | meaning |
+|---|---|
+| `EPISODES` | how many episodes in the session |
+| `EPISODE_TIME` | seconds per episode; `0` = until you stop it |
+| `TRANSPORT` | `jpeg` (default) or `raw` |
+| `SIM=1` | i2rt MuJoCo sim, no hardware touched |
+
+Anything after the script name is passed through to the launcher, e.g.
+`--max-joint-step-rad 0.1`.
+
+### `run_inference.sh` — autonomous
+
+1. Camera server starts, the GPU box is pinged
+2. **Type `GO`** to authorise motion. This is *not* the task prompt
+3. Arms ramp to the training pose (~3 s)
+4. **Type the task instruction**, e.g. `fold the towel`
+5. The policy runs, with a live 3-pane camera window
+6. End the episode: `y` success / `n` failure / `q` unlabeled, pressed **in the
+   cv2 window**; or `Ctrl-C`; or let the time limit hit
+7. Next episode re-prompts. `Enter` reuses the last instruction, `q` ends the
+   session
+
+Action chunks are prefetched, so inference for chunk N+1 overlaps execution of
+chunk N and the arm does not stall between chunks.
+
+### `run_hitl.sh` — with the Quest
+
+Same loop, plus the relay and USB tunnel. **After the relay starts you must go
+to the headset:**
+
+1. Browser → `http://127.0.0.1:8443/`
+2. Aim the controller laser at **"Start Teleop"** and pull the index trigger.
+   Required every run: the relay is fresh each time, and until you click this
+   the controllers stream nothing and no button works
+3. Squeeze **both grips** once for wrist calibration
+
+Back at the terminal, press **Space** to authorise motion (this launcher takes a
+single keypress in cbreak mode, not the typed `GO` the autonomous one wants),
+then type the task instruction. Then in VR:
+
+| control | effect |
+|---|---|
+| **right-B** | pause the policy; the arm holds position |
+| **hold grip** | drive that arm and correct it |
+| **right-B** again | resume the policy from the corrected pose |
+
+Watch the terminal for `[vr] PAUSED` / `[vr] RESUMING` to confirm each press.
+`--episode-time-s` counts **autonomous policy time only**, so a long human
+correction cannot time the episode out.
+
+Two constraints:
+
+- **Keep the headset on.** Taking it off suspends the session via the proximity
+  sensor and the controllers stop streaming. Tape the sensor for solo testing.
+- **Do not enable the in-VR camera panels.** The camera server owns the
+  RealSense devices; the relay lazy-opens the same v4l2 devices on a WebRTC
+  request and they cannot be shared.
+
+## Configuration
+
+`configs/yam_left.yaml` holds the shared session settings plus the left arm;
+`yam_right.yaml` holds only the right arm. Values that are easy to get wrong:
+
+| key | value here | why |
+|---|---|---|
+| `robot.channel` | left `can1`, right `can0` | **Verified physically on this rig, and the opposite of the i2rt defaults.** Re-confirm with `whoami_arm.py` after any rewiring |
+| `sensors.cameras.*.device_id` | pyrealsense2 serials | These are **not** the numbers in `/dev/v4l/by-id`. Get them from `rs-enumerate-devices`, or map by USB bus position |
+| `agent.start_joints` | training median | `state_stats.q50` from the checkpoint's `norm_stats.json`, per arm. All-zeros sits below the 1st percentile of the training distribution, and starting there made the policy command almost no motion |
+| `agent.park_joints` | all zeros | The mechanical rest pose, used only at shutdown |
+| `hz` | 30 | Control rate |
+| `max_steps` | 8000 | Backstop only; `EPISODE_TIME` normally ends an episode |
+| `eval.molmoact_server` | from `MOLMOACT_SERVER` | Set it in `run/nuc.env`, not here |
+
+The `front_camera` entry plays the model's `top` role. Camera order matters and
+must match training: `[top, left, right]`.
+
+## Tools
+
+All read-only unless stated. Stop the eval first — i2rt cannot share a CAN bus
+between two processes.
+
+| tool | use |
+|---|---|
+| `run/arm_health.py` | Per-motor error code, current and temperatures for both arms. Diagnoses a red-blinking arm from the motor's own fault code instead of guessing at the LED. `--watch` to poll |
+| `run/whoami_arm.py --channel can0` | Cycles that channel's gripper once so you can see which physical arm it is. Commands the gripper only; the arm holds still |
+| `run/bench_throughput.py` | Latency and duty cycle across transport and CUDA-graph settings |
+| `run/bench_server.py` | Splits a call into GPU compute versus transport |
+| `run/button_probe.py` | Prints the Quest controllers' raw button indices, for when a controller button appears dead |
+
+## Safety
+
+Layered, outermost first:
+
+1. **Driver joint limits.** i2rt clips every command to the MJCF limits with a
+   0.15 rad buffer. This sits below our code and cannot be bypassed. It does
+   **not** cover the gripper: i2rt explicitly skips it
+2. **`GO` gate.** On hardware the launcher blocks until you authorise motion.
+   Aborting there de-energizes and exits without ever commanding a position
+3. **Per-step clamp.** `--max-joint-step-rad` (default 0.3) caps how far a
+   single action may move any joint from its measured position, so one outlier
+   action cannot lunge the arm
+4. **Sub-step interpolation.** Large moves are split into 0.01 rad increments,
+   each on a control tick, bounding joint speed to roughly 0.3 rad/s. This is
+   the effective speed governor — see Known issues
+5. **Response validation.** NaN, wrong-shape and empty chunks are rejected
+   before anything reaches the motors
+6. **Shutdown.** Any exit path ramps both arms to `park_joints` and leaves the
+   motors enabled and holding. `--power-off-on-exit` de-energizes instead, which
+   zeroes all torques and lets the arms sag
+
+There is **no workspace or contact-force limit**. The upstream docs recommend
+both; only action, speed and joint limits are implemented here.
+
+Validate in sim first. `SIM=1` uses i2rt MuJoCo robots and touches no hardware.
+
+## Performance
+
+Measured on this rig (NUC to GPU box over Wi-Fi, 360×640 × 3 cameras):
+
+| configuration | round trip | GPU | transport | payload |
+|---|---|---|---|---|
+| raw frames, no CUDA graph | 0.61 s | 0.30 s | 0.30 s | 2.77 MB |
+| **JPEG q95 + CUDA graph** | **0.22 s** | 0.18 s | 0.03 s | 0.08 MB |
+
+Both are on by default. JPEG changes the policy's output by less than its own
+run-to-run sampling noise, so the compression is free in accuracy terms.
+`num_steps` above 10 buys nothing and costs latency. Concurrency buys nothing
+either: the server serializes `predict_action` behind a lock.
+
+## Rollout data
+
+Under `{storage.base_dir}/data/{storage.task_directory}/`:
+
+```
+eval/<ts>/                     unlabeled (quit) rollouts
+success/<YYYY-MM-DD>/<ts>/
+failure/<YYYY-MM-DD>/<ts>/
+eval_lerobot_v30/<session_ts>/ LeRobot dataset, if lerobot is installed
+```
+
+Each rollout has `episode.h5` (state, next_state, and a `source` tag of
+`policy` or `human` so DAgger corrections stay distinguishable) plus one PNG per
+camera per step, roughly 0.72 MB per step across all three cameras.
+
+The LeRobot conversion is optional and **cannot run in the client venv**:
+`lerobot` requires Python ≥3.12 and the client is pinned to 3.11. The session
+reports this in one line and skips it. The raw rollouts are complete on their
+own, and `lerobot_convert.py` has its own CLI, so convert later in a 3.12
+environment.
+
+## Troubleshooting
+
+**Nothing happens when I press B in VR.** The page's *Start Teleop* button was
+not clicked, or the headset came off and suspended the session. Confirm with
+`grep xr_frame` on the relay log: no `xr_frame` messages means the controllers
+are not streaming. `run/button_probe.py` shows raw button indices.
+
+**`qt.qpa.xcb: could not connect to display`.** Run from a normal terminal, not
+tmux, which does not carry `DISPLAY`. The launchers detect an unreachable
+display and fall back to headless rather than aborting, but you lose the live
+view.
+
+**The live camera window never appears.** Check `eval.live_view_enabled` in the
+config, and on the autonomous launcher that you are not passing
+`--no-live-view` (that flag exists there only).
+
+**Camera server will not start, "No device connected".** The serials in the
+config are pyrealsense2 serials, which differ from the `/dev/v4l/by-id`
+numbers. Compare against `rs-enumerate-devices`.
+
+**Server fails with CUDA OOM during graph capture.** A second server is already
+running and holding the weights. `pkill -f host_server_yam.py` first;
+`start_server.sh` refuses to start a duplicate.
+
+**One arm blinks red, the other is green.** Run `run/arm_health.py`. If all
+motors read `normal` it is not a fault: most likely that arm is unloaded or has
+lost its command stream. Over-current or over-temperature means it is straining.
+
+**An arm is somewhere unexpected, or a wrist is offset.** `arm_health.py` prints
+per-joint positions. A joint far from its commanded value with no fault code is
+mechanical: check for cable wrap or an obstruction.
+
+**Arms are mid-air and need to come down.** Do not de-energize, they will drop.
+Use the park ramp, or support them by hand before releasing.
+
+## Known issues
+
+- **The policy barely conditions on its cameras.** Blacking out all three
+  changes the mean commanded action by less than the measurement floor, and an
+  empty instruction performs the same as a real one. Run-to-run sampling noise
+  is comparable to the motion commanded. Everything on the client and transport
+  side has been verified against the checkpoint's own `config.json` and
+  `norm_stats.json`, so the remaining candidates are the server's vision
+  preprocessing or the checkpoint itself.
+- **Control cadence runs at ~0.7× of 30 Hz.** Sub-step interpolation spreads one
+  action across several control ticks. Correcting it to exactly 30 Hz removes
+  that interpolation, which raises the joint speed ceiling from ~0.3 rad/s to
+  ~9 rad/s and is dangerous at the current clamp. Left as is deliberately; if
+  revisited, pair it with a much smaller `--max-joint-step-rad` and validate in
+  sim first.
 
 ## Layout
 
 ```
 examples/yam/
-├── host_server_yam.py            # inference server (separate; see top-level README §5)
-├── launch_yaml_eval_molmoact.py  # eval launcher — main entry point
-├── molmoact_client.py            # MolmoAct (HTTP) + MolmoActLocal (in-process) policies
-├── camera_server.py              # long-lived ZMQ server owning the 3 RealSense cams
-├── camera_client.py              # ZMQ client + standalone live viewer
-├── eval_utils.py                 # per-rollout saver, cv2 viewer, labeling, conversion
-├── lerobot_convert.py            # raw rollouts -> LeRobot v3.0 dataset
-├── start_camera_server.sh        # convenience launcher for camera_server.py
-├── requirements.txt
-├── configs/
-│   ├── yam_left.yaml             # cameras, storage, eval, lerobot + left arm
-│   └── yam_right.yaml            # right arm only
-└── gello_min/                    # trimmed YAM runtime (robot/env/camera drivers)
+├── run/                            entry points and tools
+│   ├── start_server.sh             GPU box: serve the checkpoint
+│   ├── run_inference.sh            NUC: autonomous session
+│   ├── run_hitl.sh                 NUC: Quest human-in-the-loop session
+│   ├── setup_client_env.sh         build both venvs
+│   ├── nuc.env                     GPU box address and paths
+│   ├── arm_health.py               per-motor faults, current, temperature
+│   ├── whoami_arm.py               identify which arm is on a CAN channel
+│   ├── bench_throughput.py         latency and duty cycle
+│   ├── bench_server.py             GPU versus transport split
+│   └── button_probe.py             raw Quest button indices
+├── launch_molmoact_inference.py    autonomous launcher
+├── launch_yaml_eval_molmoact_vr.py human-in-the-loop launcher
+├── launch_yaml_eval_molmoact.py    original upstream launcher
+├── host_server_yam.py              inference server (runs on the GPU box)
+├── molmoact_client.py              /act client and in-process policy
+├── camera_server.py / camera_client.py
+├── eval_utils.py                   rollout saver, live view, labeling
+├── lerobot_convert.py              rollouts to LeRobot v3.0
+├── configs/                        yam_left.yaml, yam_right.yaml
+└── gello_min/                      trimmed YAM runtime (robot, env, cameras)
 ```
 
-## Install
-
-```bash
-pip install -r examples/yam/requirements.txt
-# Plus the two non-PyPI deps (see requirements.txt):
-#   i2rt    — YAM CAN/motor driver (required)
-#   lerobot — only for the optional dataset conversion
-```
-
-Run every command below **from the molmoact2 repo root** (the scripts add
-`examples/yam/` to `sys.path`, so `gello_min` and the sibling modules resolve).
-
-## Inference modes
-
-Set `eval.mode` in `configs/yam_left.yaml`:
-
-- **`server`** (default) — POST observations to a running `host_server_yam.py`
-  using the `json_numpy` wire protocol. Point `eval.molmoact_server` at the
-  server (`host:port`, full URL, or ngrok hostname; `/act` is appended).
-  Start the server per the top-level README §5, e.g.
-  `uv run python examples/yam/host_server_yam.py --port 8202`.
-- **`local`** — load the checkpoint in-process via `transformers` (no server).
-  Configure under `eval.local`. bf16 needs ~10–14 GB VRAM, fp32 ~26 GB.
-
-The two policies are interchangeable; the launcher picks one from the config.
-
-## Hardware setup
-
-1. Both YAM arms powered, e-stop released.
-2. The 3 RealSense cameras plugged into USB 3; put their serials in
-   `configs/yam_left.yaml` under `sensors.cameras`. **Order matters** — the
-   model was trained on `[top, left, right]`; here `front_camera` plays the
-   `top` role.
-3. Bring up CAN and set the camera/CAN interface names in the configs
-   (`channel:` — find them with `ip link show`). Disable the motor watchdog so
-   the arms don't collapse during long sessions (see the `i2rt` docs / your
-   YAM bring-up scripts).
-
-## Run a session
-
-Two terminals when the camera server is enabled (the default).
-
-**Terminal A — camera server (long-lived):**
-
-```bash
-bash examples/yam/start_camera_server.sh
-# or: python examples/yam/camera_server.py --config examples/yam/configs/yam_left.yaml
-```
-
-Wait for `REP bound on tcp://127.0.0.1:5555` / `PUB bound on tcp://127.0.0.1:5556`.
-It holds the cameras warm across sessions and feeds the live viewer's PUB
-stream so the cv2 window keeps repainting during inference.
-
-**Terminal B — eval:**
-
-```bash
-python examples/yam/launch_yaml_eval_molmoact.py \
-    --left_config_path  examples/yam/configs/yam_left.yaml \
-    --right_config_path examples/yam/configs/yam_right.yaml \
-    -n 10
-```
-
-`-n 10` runs 10 rollouts. Set `eval.camera_server.enabled: false` to open the
-cameras in-process instead (one fewer terminal, but the viewer freezes during
-inference).
-
-## What happens per rollout
-
-1. Arms interpolate to `agent.start_joints` — your cue to reset the workspace.
-2. Stdin prompts for the task instruction (Enter reuses the previous one).
-3. The rollout runs; a 3-pane cv2 window (`YAM Eval`) shows LEFT / FRONT / RIGHT.
-4. End it by pressing a key **in the cv2 window**:
-   - `y` → success, `n` → failure, `q` → quit (kept unlabeled under `eval/`)
-   - or let it hit `max_steps` → you're prompted on stdin afterwards.
-
-`Ctrl-C` is handled: the in-progress rollout is flushed with an `err.md`
-marker and any rollouts already labeled this session are still converted.
-
-## Where files land
-
-Under `{storage.base_dir}/data/{storage.task_directory}/`:
-
-```
-eval/<ts>/                       # quit / unlabeled rollouts
-success/<YYYY-MM-DD>/<ts>/
-failure/<YYYY-MM-DD>/<ts>/
-eval_lerobot_v30/<session_ts>/   # LeRobot v3.0 dataset (labeled rollouts, end of session)
-```
-
-Each rollout has `episode.h5` (joint trajectory + instruction) and one PNG per
-camera per frame under `left_rgb/`, `front_rgb/`, `right_rgb/`.
-
-## Key config knobs (`configs/yam_left.yaml`)
-
-| Key | Meaning |
-|---|---|
-| `eval.mode` | `server` (HTTP) or `local` (in-process). |
-| `eval.molmoact_server` | Server address for `mode: server`. |
-| `eval.local.*` | Checkpoint / device / dtype for `mode: local`. |
-| `eval.camera_server.enabled` | `true` uses the ZMQ camera server; `false` opens cameras in-process. |
-| `eval.live_view_enabled` | `false` disables the cv2 window (headless runs). |
-| `max_steps` | Per-rollout timeout in control steps. |
-| `storage.*` | Output location, instruction, PNG save settings. |
-| `lerobot.*` | End-of-session dataset conversion knobs. |
-
-## Camera server, standalone
-
-Sanity-check the cameras independently of the eval loop:
-
-```bash
-python examples/yam/camera_client.py --mode sub      # subscribe to the PUB stream
-```
-
-## VR (Meta Quest) human-in-the-loop handoff
-
-`launch_yaml_eval_molmoact_vr.py` is a sibling entry point (not a flag on the
-launcher above) that adds a DAgger-style pause / teleoperate / resume loop on
-top of the same eval session, using the `vr-teleop-kit` WebXR stack (see
-`../../vr-teleop-kit/README.md`) for the Quest side.
-
-On the Quest controller: right-**B** pauses the policy (the robot holds its
-current position); hold **grip** on either hand to drive that arm directly via
-VR teleop/IK; release grip to freeze in place again; right-**B** again resumes
-the policy from wherever the arm ended up (a fresh policy inference call is
-issued — no stale action chunk is replayed).
-
-### Install (once, on the YAM NUC)
-
-A dedicated client venv (kept separate from the server's uv `.venv` and from
-vr-teleop-kit's relay venv, whose `[relay]` extras clash):
-
-```bash
-examples/yam/run/setup_client_env.sh
-```
-
-This creates `examples/yam/.venv` and installs `requirements.txt` (torch CPU
-wheels — the NUC has no GPU), bare `vr-teleop-kit`, and `i2rt`. Override the
-checkout locations with `VR_KIT=` / `I2RT=` if they aren't at
-`/home/yambox/{vr-teleop-kit,i2rt}`. The relay itself lives in the
-vr-teleop-kit venv (`pip install -e "/path/to/vr-teleop-kit[relay]"`).
-
-### Topology
-
-- **4090 GPU box** — `host_server_yam.py` (`examples/yam/run/start_server.sh`).
-- **YAM NUC** — camera server, the `vr-teleop-relay`, and
-  `launch_yaml_eval_molmoact_vr.py`, all brought up together by
-  `examples/yam/run/start_nuc.sh`.
-- **Meta Quest** — browser loads the relay's WebXR page over LAN.
-
-> **Camera ownership:** the molmoact2 camera server owns the 3 RealSense
-> cameras and both the policy and the on-NUC cv2 viewer read from it. The
-> relay lazy-opens cameras only on an in-VR WebRTC request, so leave the
-> in-VR camera panels off — otherwise it collides with the camera server for
-> the same USB devices. The operator watches the scene via the `YAM Eval`
-> cv2 window (and Quest passthrough / direct line of sight).
-
-### Safety + sim-first (do this before ever powering the arms)
-
-`launch_yaml_eval_molmoact_vr.py` has guards so you validate everything
-without hardware first:
-
-- `--sim` runs against i2rt MuJoCo sim robots — **no CAN, no hardware
-  touched**. Watch the sim arm in `vr-teleop-kit/tools/viewer_client.py`.
-- `--no-policy` is a teleop-only sanity loop (no policy, no camera server, no
-  4090): the arm holds until you grip to move it. The smallest first test that
-  VR control maps sanely to the arm.
-- On hardware (no `--sim`) the launcher **blocks and asks you to type `GO`**
-  before any motion, and nothing is commanded if you abort. Disable only with
-  `--no-require-confirm`.
-- `--max-joint-step-rad` (default `0.3`) clamps each policy step so a single
-  bad action can't lunge the arm.
-
-**Stage 1 — teleop-only sim** (terminals; needs only the relay + Quest):
-
-```bash
-# T1 relay
-cd vr-teleop-kit && .venv/bin/vr-teleop-relay
-# T2 Quest over USB
-adb reverse tcp:8443 tcp:8443
-# T3 + T4 watch the sim arms
-cd vr-teleop-kit && .venv/bin/python tools/viewer_client.py --arm right --from-id molmoact-vr-eval
-cd vr-teleop-kit && .venv/bin/python tools/viewer_client.py --arm left  --from-id molmoact-vr-eval
-# T5 the launcher (from molmoact2 root)
-export YAM_XML=/home/yambox/i2rt/i2rt/robot_models/arm/yam/yam.xml
-examples/yam/.venv/bin/python examples/yam/launch_yaml_eval_molmoact_vr.py \
-    --left_config_path examples/yam/configs/yam_left.yaml \
-    --right_config_path examples/yam/configs/yam_right.yaml \
-    --ws-url ws://127.0.0.1:8443/ws --sim --no-policy -n 1
-# Quest browser -> http://127.0.0.1:8443/ -> enter VR -> calibrate -> grip to move.
-```
-
-**Stage 2 — full sim** (adds the policy + cameras; still no arm hardware). Also
-start the camera server (T0) and the 4090 server, then drop `--no-policy`:
-
-```bash
-# T0 camera server
-examples/yam/.venv/bin/python examples/yam/camera_server.py --config examples/yam/configs/yam_left.yaml
-# T5 launcher (policy drives the SIM arm; right-B/grip to intervene)
-examples/yam/.venv/bin/python examples/yam/launch_yaml_eval_molmoact_vr.py \
-    --left_config_path examples/yam/configs/yam_left.yaml \
-    --right_config_path examples/yam/configs/yam_right.yaml \
-    --ws-url ws://127.0.0.1:8443/ws --sim -n 1
-```
-
-**Stage 3 — hardware.** Same as Stage 2 **without** `--sim`. The launcher will
-prompt for `GO` before the arms move. Keep a hand on the e-stop.
-
-### One-command bring-up (tmux)
-
-Edit `examples/yam/run/nuc.env` once — set `MOLMOACT_SERVER` to the 4090
-box's LAN address (the rest is prefilled for this NUC) — then:
-
-```bash
-# On the 4090 GPU box:
-examples/yam/run/start_server.sh                 # MolmoAct2-BimanualYAM on :8202
-
-# On the YAM NUC (camera server + relay + eval launcher, in one tmux session):
-examples/yam/run/start_nuc.sh                    # add -d to start detached
-```
-
-`start_nuc.sh` starts the camera server and relay first, waits until both are
-listening (ZMQ :5555 and HTTPS :8443), then launches the VR eval. Tear it all
-down (arms parked first) with `examples/yam/run/stop_nuc.sh`.
-
-On the **Quest headset:** browser → `https://192.168.0.180:8443/`, accept the
-self-signed-cert warning, enter VR, run the wrist-calibration ritual, then
-operate as described above.
-
-### Manual bring-up (three panes)
-
-Equivalent to `start_nuc.sh`, if you prefer separate panes. Three
-terminals/tmux panes on the NUC:
-
-**Pane A — camera server** (unchanged):
-
-```bash
-bash examples/yam/start_camera_server.sh
-```
-
-**Pane B — vr-teleop relay** (new). Quest and NUC share Wi-Fi here, so use the
-LAN HTTPS transport (not USB `adb reverse`):
-
-```bash
-cd /path/to/vr-teleop-kit
-mkdir -p certs   # first time only
-openssl req -x509 -newkey rsa:4096 -nodes -days 825 \
-    -keyout certs/key.pem -out certs/cert.pem \
-    -subj "/CN=$(hostname)" \
-    -addext "subjectAltName=DNS:$(hostname),DNS:localhost,IP:127.0.0.1,IP:<nuc-lan-ip>"
-vr-teleop-relay --host 0.0.0.0 --ssl-keyfile certs/key.pem --ssl-certfile certs/cert.pem
-```
-
-**Pane C — the VR-aware eval launcher** (from the molmoact2 repo root):
-
-```bash
-export YAM_XML=/path/to/i2rt/i2rt/robot_models/arm/yam/yam.xml   # or an ./i2rt clone
-export LEFT_REST_POSE="0,0,0,0,0,0,1.0"    # optional; falls back to configs' start_joints
-export RIGHT_REST_POSE="0,0,0,0,0,0,0.0"   # optional
-python examples/yam/launch_yaml_eval_molmoact_vr.py \
-    --left_config_path  examples/yam/configs/yam_left.yaml \
-    --right_config_path examples/yam/configs/yam_right.yaml \
-    --ws-url wss://127.0.0.1:8443/ws \
-    -n 10
-```
-
-(`wss://127.0.0.1` connects locally to the relay in Pane B; the teleop client
-skips TLS validation specifically for `localhost`/`127.0.0.1`, so the
-self-signed cert doesn't need to be trusted on the NUC itself.)
-
-**Quest headset:** browser → `https://<nuc-lan-ip>:8443/`, accept the
-self-signed-cert warning, enter VR, run the one-time wrist-calibration ritual,
-then operate as described above.
-
-Rollouts recorded with this launcher tag each step's `source` (`"policy"` or
-`"human"`) in `episode.h5`, so DAgger-corrected segments stay distinguishable
-from policy-driven ones.
+The `gello_min` runtime is vendored and trimmed from
+<https://github.com/williamtsai726/YAM>.
