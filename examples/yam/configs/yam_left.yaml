@@ -18,19 +18,37 @@ sensors:
       device_id: "352122271723"
 
 # Left YAM arm. `channel` is the CAN interface name from `ip link show`.
-# This NUC exposes can0 (left) / can1 (right), matching vr-teleop-kit's
-# teleop_bi_yam defaults.
+# can1 is the physical LEFT arm on this rig. The channels are the opposite way
+# round from teleop_bi_yam's defaults: identified from the arm health readout,
+# where the offset wrist and the 7 A holding current showed up on can0 while
+# the physically offset/loaded arm was the right one.
 robot:
   _target_: gello_min.yam.YAMRobot
-  channel: can0
+  channel: can1
 
-# Only `start_joints` is used by eval (the arm interpolates here between
-# rollouts). 7-D: 6 arm joints + 1 gripper.
+
+# Home pose = the median state this checkpoint was trained on, the FIRST half
+# of norm_stats.json state_stats.q50 (metadata_by_tag.yam_dual_molmoact2).
+# The halves map straight to left/right now that the CAN channels point at
+# the right arms; an earlier mirrored assignment was compensating for that.
+# All-zeros sits BELOW the 1st percentile of that distribution: joints 2/3
+# have training means of ~1.38/~1.22 rad (q01 ~0.01/~0.02), so homing there
+# started every episode outside the training distribution and the policy
+# commanded almost no motion. Trailing value is the gripper, i2rt
+# convention 0=closed 1=open, held fully open for a reset.
 agent:
-  start_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+  start_joints: [-0.075, 1.452, 1.279, -0.800, 0.116, -0.226, 1.0]
+  # Where the arms are parked on shutdown, before motor torques are
+  # zeroed: the YAM mechanical rest pose (all-zero joints, gripper open),
+  # which is what vr-teleop-kit ramps to and is safe to de-energize from.
+  # Deliberately NOT start_joints: releasing from the raised training
+  # posture would let the arms sag much further.
+  park_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 hz: 30            # control loop rate
-max_steps: 1000   # per-rollout timeout in control steps
+max_steps: 8000   # backstop only; at ~12-18 steps/s this is ~7-11 min, so
+                  # --episode-time-s is what actually ends an episode
+                  # so EPISODE_TIME is the limit that actually governs an episode
 
 # Where rollouts + the LeRobot dataset are written:
 #   {base_dir}/data/{task_directory}/{eval,success,failure}/...
@@ -56,7 +74,10 @@ lerobot:
 
 # Eval session configuration (consumed by launch_yaml_eval_molmoact.py).
 eval:
-  live_view_enabled: false     # show the 3-pane cv2 window during rollouts
+  # Show the 3-pane cv2 window (LEFT / FRONT / RIGHT) during rollouts. The
+  # launchers render it on the main thread; disable per-run with --no-live-view
+  # (or here) for a headless box with no X display.
+  live_view_enabled: true
 
   # How inference runs:
   #   server -> POST observations to a running host_server_yam.py (default)

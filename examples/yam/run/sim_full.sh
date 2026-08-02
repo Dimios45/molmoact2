@@ -12,7 +12,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-VR_KIT="${VR_KIT:-/home/yambox/vr-teleop-kit}"
+VR_KIT="${VR_KIT:-$ROOT/third_party/vr-teleop-kit}"   # vendored in-tree
 export YAM_XML="${YAM_XML:-/home/yambox/i2rt/i2rt/robot_models/arm/yam/yam.xml}"
 # shellcheck source=nuc.env
 source "$SCRIPT_DIR/nuc.env"   # MOLMOACT_SERVER (the 4090 box), etc.

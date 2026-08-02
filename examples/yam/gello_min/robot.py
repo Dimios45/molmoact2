@@ -102,6 +102,18 @@ class BimanualRobot(Robot):
         self._robot_l.command_joint_state(joint_state[: self._robot_l.num_dofs()])
         self._robot_r.command_joint_state(joint_state[self._robot_l.num_dofs() :])
 
+    def close(self) -> None:
+        """De-energize both arms. Each arm is closed independently so a failure
+        on one still releases the other."""
+        for robot in (self._robot_l, self._robot_r):
+            close = getattr(robot, "close", None)
+            if close is None:
+                continue
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 — best-effort on the other arm
+                print(f"close() failed for {robot}: {exc}")
+
     def get_observations(self) -> Dict[str, np.ndarray]:
         l_obs = self._robot_l.get_observations()
         r_obs = self._robot_r.get_observations()

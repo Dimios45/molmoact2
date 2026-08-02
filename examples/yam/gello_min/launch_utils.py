@@ -64,3 +64,43 @@ def move_to_start_position(
     for jnt in np.linspace(curr_joints, reset_joints, steps):
         env.step(jnt, reset=True)
         time.sleep(0.001)
+
+
+def move_to_park_position(
+    env,
+    bimanual: bool = False,
+    left_cfg: Optional[Dict[str, Any]] = None,
+    right_cfg: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Interpolate to ``agent.park_joints`` (falling back to ``start_joints``).
+
+    Kept separate from :func:`move_to_start_position` because the two poses have
+    different jobs. Episodes start at the pose the policy was trained on, which
+    for the YAM checkpoint is a bent posture over the table. Shutdown parks at
+    the arm's mechanical rest pose, which is where it is safe to zero the motor
+    torques: the arms sag much less from there than from a raised pose.
+
+    Reads joints only, never ``env.get_obs()``: parking often runs right after a
+    Ctrl-C, and a camera-server ZMQ request interrupted mid-handshake would raise
+    and leave the arms unparked exactly when it matters most.
+    """
+    cfgs = [c for c in ((left_cfg,) if not bimanual else (left_cfg, right_cfg)) if c]
+    if not cfgs:
+        return
+    target_list = []
+    for cfg in cfgs:
+        agent = cfg.get("agent") or {}
+        pose = agent.get("park_joints") or agent.get("start_joints")
+        if pose is None:
+            print("Park skipped: no agent.park_joints or agent.start_joints in config.")
+            return
+        target_list.append(np.asarray(pose, dtype=float))
+    target = np.concatenate(target_list)
+
+    curr = np.asarray(env.get_robot_state()["joint_positions"], dtype=float)
+    if target.shape != curr.shape:
+        print(f"Park skipped: pose {target.shape} vs robot {curr.shape}.")
+        return
+    # Same cadence as vr-teleop-kit's ramp_to_rest: ~3 s in 90 increments.
+    for alpha in np.linspace(0.0, 1.0, 90):
+        env.step_command_only(curr + alpha * (target - curr))

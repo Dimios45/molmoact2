@@ -201,11 +201,14 @@ class CameraServer:
                     sock.close(linger=0)
                 except Exception:  # noqa: BLE001 — best-effort cleanup
                     pass
-        for cam in self.cameras.values():
+        # close() joins each capture thread before stopping its pipeline.
+        # Merely setting _stop_event and exiting tore librealsense down while
+        # threads were still inside wait_for_frames, which aborted with SIGABRT.
+        for name, cam in self.cameras.items():
             try:
-                cam._stop_event.set()
-            except Exception:  # noqa: BLE001 — best-effort cleanup
-                pass
+                cam.close()
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                logger.warning("Closing camera %s failed: %s", name, exc)
         logger.info("Camera server stopped.")
 
 

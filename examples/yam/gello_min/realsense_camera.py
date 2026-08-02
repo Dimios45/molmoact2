@@ -96,6 +96,31 @@ class RealSenseCamera(CameraDriver):
                 time.sleep(0.05)
                 self._start_pipeline()
 
+    def close(self) -> None:
+        """Stop the capture thread, then release the RealSense pipeline.
+
+        Order matters. The capture loop calls ``wait_for_frames`` while holding
+        ``self._lock``, so tearing librealsense down from another thread while
+        that call is in flight aborts the process with SIGABRT (the "Aborted
+        (core dumped)" seen whenever the camera server was stopped). Signal the
+        loop, wait for it to leave the C++ call, and only then stop the
+        pipeline. Idempotent, so repeated calls are harmless.
+        """
+        self._stop_event.set()
+        thread = self._capture_thread
+        if thread is not None and thread.is_alive():
+            # A little longer than one wait_for_frames timeout, so the loop has
+            # time to return from librealsense before we give up on it.
+            thread.join(timeout=self._read_timeout_ms / 1000.0 + 1.0)
+        self._capture_thread = None
+        with self._lock:
+            if self._pipeline is not None:
+                try:
+                    self._pipeline.stop()
+                except Exception:  # noqa: BLE001 — best-effort cleanup
+                    pass
+                self._pipeline = None
+
     def _start_pipeline(self):
         rs = self._rs
 

@@ -31,6 +31,8 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field, fields
@@ -53,7 +55,7 @@ from eval_utils import (
     resolve_label,
 )
 from gello_min.env import RobotEnv
-from gello_min.launch_utils import move_to_start_position
+from gello_min.launch_utils import move_to_park_position, move_to_start_position
 from gello_min.logging_utils import log_collect_demos
 from molmoact_client import MolmoAct, MolmoActLocal
 
@@ -81,6 +83,27 @@ _right_cfg: Optional[Dict[str, Any]] = None
 _teleop: Optional[BiQuestTeleoperator] = None
 _cleanup_done: bool = False
 _motion_armed: bool = False  # set True only after motion is confirmed/started
+_power_off_on_exit: bool = False  # set from --power-off-on-exit
+POWER_OFF_GRACE_S = 3.0  # seconds to cancel de-energizing with Ctrl-C
+
+
+def _display_available() -> bool:
+    """True when a GUI window can actually be opened.
+
+    cv2 here is built against Qt5, and Qt does not raise when it cannot reach a
+    display: it calls abort(), taking the whole session down with
+    "qt.qpa.xcb: could not connect to display". That is unrecoverable from
+    Python, so the only safe approach is to look before opening a window.
+    """
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    disp = os.environ.get("DISPLAY", "")
+    if not disp:
+        return False
+    m = re.match(r"^:(\d+)", disp)
+    if m:  # local display -- require the socket to actually exist
+        return Path(f"/tmp/.X11-unix/X{m.group(1)}").exists()
+    return True  # remote form like host:0; assume reachable
 
 
 def _park_robot() -> None:
@@ -98,16 +121,66 @@ def _park_robot() -> None:
         except Exception as exc:  # noqa: BLE001 — best-effort cleanup
             logger.warning("Teleop disconnect failed: %s", exc)
     if not _motion_armed:
+        # Do not move the arm — that is the GO gate's promise. But building the
+        # robot energized the motors and started i2rt's non-daemon control
+        # thread, which keeps the interpreter alive; de-energizing releases it
+        # and restores the pre-run state.
         print("No motion was armed — exiting without commanding the arm.")
+        try:
+            close = getattr(_env.robot() if _env is not None else None, "close", None)
+            if close is not None:
+                close()
+                print("  arms de-energized.")
+        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+            logger.warning("Power-off failed: %s", exc)
         return
-    print("Parking robot at start position...")
+    print("Parking robot at the rest pose...")
     try:
-        if _bimanual:
-            move_to_start_position(_env, True, _left_cfg, _right_cfg)
-        else:
-            move_to_start_position(_env, False, _left_cfg)
+        move_to_park_position(_env, _bimanual, _left_cfg, _right_cfg)
     except Exception as exc:  # noqa: BLE001 — best-effort cleanup
         logger.warning("Parking failed: %s", exc)
+
+    if not _power_off_on_exit:
+        # Leave the motors enabled so both arms hold the rest pose and stay in
+        # their healthy (green) state. close() only stops the comm loop and
+        # shuts the CAN interface -- it never explicitly disables the motors --
+        # so after it the arms drift into a command-less state and can fault
+        # (red blink). Whichever arm is closed first sits that way longest,
+        # which is why the two ended up looking different.
+        #
+        # os._exit because i2rt's control thread is non-daemon and only stops
+        # inside close(): a normal return would hang in threading._shutdown
+        # waiting for a thread we are deliberately keeping alive. Everything
+        # that needed flushing (rollouts, dataset conversion) is already done.
+        print("Arms parked at the rest pose, holding, motors still enabled.")
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+    # Ramp to the rest pose, then de-energize. The grace window exists because i2rt's
+    # close() zeroes all motor torques, so the arms stop being held and can sag
+    # from the home pose: the operator gets a few seconds to intervene before
+    # that happens.
+    try:
+        print(
+            f"\nArms at the rest pose. Powering off in {POWER_OFF_GRACE_S:.0f}s "
+            "(motor torques -> 0, arms no longer held).\n"
+            "  Press Ctrl-C now to keep them energized and holding instead."
+        )
+        time.sleep(POWER_OFF_GRACE_S)
+    except KeyboardInterrupt:
+        print("Power-off cancelled — arms stay energized, holding the rest pose.")
+        return
+    print("Powering off (motor torques -> 0) ...")
+    try:
+        close = getattr(_env.robot() if _env is not None else None, "close", None)
+        if close is None:
+            print("  robot exposes no close(); arms remain energized.")
+        else:
+            close()
+            print("  arms de-energized.")
+    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+        logger.warning("Power-off failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +278,12 @@ class Args:
     require_confirm: bool = True
     """On hardware (not --sim), require one Space key before any arm motion.
     Set False only for unattended runs you have separately made safe."""
+
+    power_off_on_exit: bool = False
+    """De-energize after parking. Off by default so both arms park at the rest
+    pose and keep holding it in their healthy state; close() zeroes all motor
+    torques and the arms then sag and can fault. Matches the autonomous
+    launcher."""
 
     ik: VrIkOverrides = field(default_factory=VrIkOverrides)
 
@@ -528,11 +607,23 @@ def run_session_vr(
     eval_cfg = left_cfg.get("eval") or {}
     cam_srv_cfg = eval_cfg.get("camera_server") or {}
     pub_endpoint = cam_srv_cfg.get("pub_endpoint") if cam_srv_cfg.get("enabled") else None
+    # pub_endpoint deliberately unused: it selects LiveCameraView's "thread"
+    # mode, which drives cv2 from a daemon thread. This OpenCV is built against
+    # Qt5, whose GUI must run on the main thread, so thread mode deadlocks
+    # silently — no window, no error. Inference is ~0.2 s now (JPEG + CUDA
+    # graphs), so a main-thread window barely stutters where it used to freeze
+    # for 9-16 s, which is what thread mode was working around.
+    _ = pub_endpoint
     live_view = LiveCameraView(
-        enabled=bool(eval_cfg.get("live_view_enabled", True)),
-        pub_endpoint=pub_endpoint,
+        enabled=bool(eval_cfg.get("live_view_enabled", True)) and _display_available(),
+        pub_endpoint=None,
         recv_timeout_ms=int(cam_srv_cfg.get("recv_timeout_ms", 100)),
     )
+
+    if not _display_available():
+        print("[view] No display detected (DISPLAY unset) — running headless, no cv2 window.\n"
+              "       Label episodes at the stdin prompt instead of with y/n/q.\n"
+              "       For the live view, run from a desktop terminal or: export DISPLAY=:1")
 
     session_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     labeled_rollouts: List[Path] = []
@@ -634,6 +725,20 @@ def _convert_if_any(
             image_writer_threads=int(lerobot_cfg.get("image_writer_threads", 0)),
             parallel_encoding=bool(lerobot_cfg.get("parallel_encoding", True)),
         )
+    except ImportError as exc:
+        # lerobot is an optional git-only install used only for this conversion
+        # (see requirements.txt). Report one clear line instead of a traceback
+        # that reads as though the rollout itself failed: the raw rollouts are
+        # already flushed to disk and are complete on their own.
+        # NB: do not pre-check with find_spec("lerobot") — the repo has a bare
+        # lerobot/ submodule directory, so that resolves to a namespace package
+        # and reports present even when the real package is absent.
+        print(f"\n[session] Skipping LeRobot conversion: {exc}")
+        print("  The raw rollouts are complete (episode.h5 + per-camera PNGs) at:")
+        for path in labeled_rollouts:
+            print(f"    {path}")
+        print('  To enable it:  examples/yam/.venv/bin/pip install '
+              '"git+https://github.com/allenai/lerobot.git@molmoact2-policy"')
     except Exception as exc:  # noqa: BLE001 — keep raw rollouts even if conversion fails
         logger.exception("LeRobot conversion failed: %s", exc)
 
@@ -719,11 +824,12 @@ def main() -> None:
 
     env, left_cfg, right_cfg, bimanual = _build_env(args)
 
-    global _env, _bimanual, _left_cfg, _right_cfg, _teleop, _motion_armed
+    global _env, _bimanual, _left_cfg, _right_cfg, _teleop, _motion_armed, _power_off_on_exit
     _env = env
     _bimanual = bimanual
     _left_cfg = left_cfg
     _right_cfg = right_cfg
+    _power_off_on_exit = args.power_off_on_exit
 
     viewer_publish = bool(args.viewer_publish or args.sim)
     print(f"Robot mode : {'SIM (i2rt MuJoCo — no hardware)' if args.sim else 'HARDWARE'}")
@@ -805,6 +911,11 @@ def main() -> None:
         viewer_publish=viewer_publish,
         episode_time_s=args.episode_time_s,
     )
+
+    # See launch_molmoact_inference: threading._shutdown() joins i2rt's
+    # non-daemon control thread before atexit runs, so cleanup must happen here
+    # or the interpreter hangs until the operator hits Ctrl-C.
+    _park_robot()
 
 
 if __name__ == "__main__":

@@ -3,17 +3,29 @@
 # storage, lerobot, and eval settings all come from yam_left.yaml.
 
 # Right YAM arm. `channel` is the CAN interface name from `ip link show`.
-# This NUC: can1 is the right arm (can0 is left).
+# can0 is the physical RIGHT arm on this rig (see yam_left.yaml).
 robot:
   _target_: gello_min.yam.YAMRobot
-  channel: can1
+  channel: can0
 
-# All-zero arm joints is the YAM home pose (matches vr-teleop-kit's rest pose,
-# which every teleop/record session ramps to). The trailing element is the
-# gripper in i2rt convention (0 = closed, 1 = open); ramp_to_rest always homes
-# with the gripper OPEN, so both arms use 1.0 here.
+
+# Home pose = the median state this checkpoint was trained on, the SECOND half
+# of norm_stats.json state_stats.q50 (metadata_by_tag.yam_dual_molmoact2).
+# The halves map straight to left/right now that the CAN channels point at
+# the right arms; an earlier mirrored assignment was compensating for that.
+# All-zeros sits BELOW the 1st percentile of that distribution: joints 2/3
+# have training means of ~1.38/~1.22 rad (q01 ~0.01/~0.02), so homing there
+# started every episode outside the training distribution and the policy
+# commanded almost no motion. Trailing value is the gripper, i2rt
+# convention 0=closed 1=open, held fully open for a reset.
 agent:
-  start_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+  start_joints: [0.081, 1.546, 1.247, -0.683, -0.133, 0.193, 1.0]
+  # Where the arms are parked on shutdown, before motor torques are
+  # zeroed: the YAM mechanical rest pose (all-zero joints, gripper open),
+  # which is what vr-teleop-kit ramps to and is safe to de-energize from.
+  # Deliberately NOT start_joints: releasing from the raised training
+  # posture would let the arms sag much further.
+  park_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 hz: 30
-max_steps: 1000
+max_steps: 8000

@@ -23,7 +23,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-VR_KIT="${VR_KIT:-/home/yambox/vr-teleop-kit}"
+VR_KIT="${VR_KIT:-$ROOT/third_party/vr-teleop-kit}"   # vendored in-tree
 export YAM_XML="${YAM_XML:-/home/yambox/i2rt/i2rt/robot_models/arm/yam/yam.xml}"
 # shellcheck source=nuc.env
 source "$SCRIPT_DIR/nuc.env"
@@ -46,7 +46,22 @@ SIM_FLAG=""; [[ "${SIM:-0}" == "1" ]] && SIM_FLAG="--sim"
 [[ -f "$YAM_XML"   ]] || { echo "YAM_XML not found: $YAM_XML"; exit 1; }
 
 pids=()
-cleanup() { echo; echo "shutting down helpers..."; for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done; }
+_cleaned=0
+cleanup() {
+    # Guarded: the trap fires for both INT and EXIT, which otherwise ran twice.
+    [[ "$_cleaned" == "1" ]] && return; _cleaned=1
+    echo; echo "shutting down helpers..."
+    # SIGINT first so the camera server unwinds its ZMQ sockets and RealSense
+    # pipelines; a bare SIGTERM mid-ZMQ-call makes it abort with a core dump.
+    for p in "${pids[@]:-}"; do kill -INT "$p" 2>/dev/null || true; done
+    for _ in 1 2 3 4 5 6; do
+        pending=0
+        for p in "${pids[@]:-}"; do kill -0 "$p" 2>/dev/null && pending=1; done
+        [[ "$pending" == "0" ]] && return
+        sleep 0.5
+    done
+    for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
+}
 trap cleanup EXIT INT TERM
 
 wait_port() { local h=$1 p=$2 t=${3:-40} i=0; echo -n "  waiting $h:$p "; while (( i < t*2 )); do timeout 1 bash -c ">/dev/tcp/$h/$p" 2>/dev/null && { echo OK; return 0; }; echo -n .; sleep 0.5; ((i++)); done; echo TIMEOUT; return 1; }

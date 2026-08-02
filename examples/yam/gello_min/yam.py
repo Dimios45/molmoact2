@@ -82,6 +82,18 @@ class YAMRobot(Robot):
             joint_pos = np.pad(joint_pos, (0, 7 - len(joint_pos)), "constant")
         return joint_pos
 
+    def close(self) -> None:
+        """De-energize the arm: stops the control thread and sets all motor
+        torques to zero (i2rt ``MotorChainRobot.close``).
+
+        The arm is no longer held after this, so it can sag under gravity.
+        Always ramp to a rest pose first. Safe to call more than once.
+        """
+        inner = getattr(self, "robot", None)
+        if inner is not None and hasattr(inner, "close"):
+            inner.close()
+            self.robot = None
+
     def command_joint_pos(self, target_pos):
         # Ensure we send exactly 7 joints to the I2RT robot
         if len(target_pos) > 7:

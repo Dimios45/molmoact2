@@ -22,7 +22,7 @@ DETACH=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"                 # molmoact2 repo root
-VR_KIT="${VR_KIT:-/home/yambox/vr-teleop-kit}"            # vr-teleop-kit checkout
+VR_KIT="${VR_KIT:-$ROOT/third_party/vr-teleop-kit}"   # vendored in-tree
 
 # shellcheck source=nuc.env
 source "$SCRIPT_DIR/nuc.env"

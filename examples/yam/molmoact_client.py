@@ -58,6 +58,9 @@ STATE_DIM = 14
 DEFAULT_NUM_STEPS = 10
 
 
+ACTION_HORIZON = 30
+
+
 def _maybe_jpeg(arr: Any, quality: int) -> Any:
     """Return ``arr`` JPEG-encoded as a 1-D uint8 array, or unchanged if
     ``quality <= 0``.
@@ -77,6 +80,20 @@ def _maybe_jpeg(arr: Any, quality: int) -> Any:
     buf = io.BytesIO()
     Image.fromarray(a, mode="RGB").save(buf, format="JPEG", quality=quality)
     return np.frombuffer(buf.getvalue(), dtype=np.uint8)
+
+
+def _swap_arm_halves(v: Any) -> np.ndarray:
+    """Exchange the two 7-DOF halves of a 14-D state vector or (N, 14) chunk.
+
+    Kept as an escape hatch, off by default. It was added when mirrored motion
+    looked like the checkpoint ordering its 14-D vector [right, left]. The real
+    cause was the CAN channels being mapped to the wrong arms in the configs, so
+    our own state was [right, left] before it ever reached the model; that is
+    fixed at the source now. Applied on the way in and again on the way out, so
+    the rest of the pipeline keeps working in [left, right].
+    """
+    a = np.asarray(v)
+    return np.concatenate([a[..., 7:], a[..., :7]], axis=-1)
 
 
 def _validate_actions(actions: Any, expected_dim: int = 14) -> np.ndarray:
@@ -134,11 +151,16 @@ class MolmoAct(PolicyBase):
         server: Optional[str] = None,
         jpeg_quality: Optional[int] = None,
         cuda_graph: Optional[bool] = None,
+        swap_arms: Optional[bool] = None,
     ):
         self.logger = get_molmoact_logger()
         self.url = _normalize_server_url(server)
         self.multi_views = True
-        self.action_horizon = 25
+        # 30 = the checkpoint's max_action_horizon (config.json), and what the
+        # reference deployment runs (--actions_per_chunk 30). The server returns
+        # 30 actions per call; executing only 25 silently discarded 17% of every
+        # inference.
+        self.action_horizon = ACTION_HORIZON
 
         # Request CUDA-graph capture per call. Measured 0.31s -> 0.18s of GPU
         # time, and the payload flag works even when the server was started
@@ -157,6 +179,12 @@ class MolmoAct(PolicyBase):
             # are a policy-accuracy risk not worth taking for ~10 ms.
             jpeg_quality = int(os.environ.get("MOLMOACT_JPEG", "95"))
         self.jpeg_quality = int(jpeg_quality)
+        # Off by default: the mirroring this compensated for came from the CAN
+        # channels being assigned to the wrong arms, which is fixed in the
+        # configs. MOLMOACT_SWAP_ARMS=1 re-enables it for A/B comparison.
+        if swap_arms is None:
+            swap_arms = os.environ.get("MOLMOACT_SWAP_ARMS", "0") not in ("0", "false", "False")
+        self.swap_arms = bool(swap_arms)
         # Keep-alive: one connection reused for every /act call.
         self.session = requests.Session()
 
@@ -168,6 +196,7 @@ class MolmoAct(PolicyBase):
             "Transport: keep-alive session, "
             + (f"JPEG q={self.jpeg_quality}" if self.jpeg_quality > 0 else "raw frames")
             + f", cuda_graph={self.cuda_graph}"
+            + (", ARM HALVES SWAPPED ([right, left])" if self.swap_arms else "")
         )
 
     def get_action_horizon(self):
@@ -297,7 +326,7 @@ class MolmoAct(PolicyBase):
                     "right_cam": _maybe_jpeg(right_img_np, q),
                     "timestamp": time.time(), # add timestamp for debugging
                     "instruction": instruction,
-                    "state": state,
+                    "state": _swap_arm_halves(state) if self.swap_arms else state,
                     "normalization_tag": "yam_dual_molmoact2",
                     "enable_cuda_graph": self.cuda_graph,
                 }
@@ -334,7 +363,9 @@ class MolmoAct(PolicyBase):
             # Validate before anything can be commanded to the arm: a server
             # error or numerical blow-up must not reach the motors as NaNs.
             if isinstance(response_data, dict) and "actions" in response_data:
-                response_data["actions"] = _validate_actions(response_data["actions"])
+                acts = _validate_actions(response_data["actions"])
+                # Unswap so the launcher still applies [left, right] to the arms.
+                response_data["actions"] = _swap_arm_halves(acts) if self.swap_arms else acts
                 if (server_dt := response_data.get("dt_ms")) is not None:
                     self.logger.info(
                         f"Server compute {float(server_dt) / 1000.0:.3f}s of "
@@ -539,7 +570,11 @@ class MolmoActLocal(PolicyBase):
     ) -> None:
         self.logger = get_molmoact_logger()
         self.multi_views = True
-        self.action_horizon = 25
+        # 30 = the checkpoint's max_action_horizon (config.json), and what the
+        # reference deployment runs (--actions_per_chunk 30). The server returns
+        # 30 actions per call; executing only 25 silently discarded 17% of every
+        # inference.
+        self.action_horizon = ACTION_HORIZON
         self.num_steps = int(num_steps)
         self.enable_cuda_graph = bool(enable_cuda_graph)
 
