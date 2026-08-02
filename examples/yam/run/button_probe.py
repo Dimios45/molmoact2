@@ -6,7 +6,7 @@ to find the real index of the B / Y button on THIS headset+browser (the teleop
 expects grip=1, A/X=4, B/Y=5).
 
     # relay must be running; Quest in VR streaming poses
-    /home/yambox/vr-teleop-kit/.venv/bin/python examples/yam/run/button_probe.py
+    third_party/vr-teleop-kit/.venv/bin/python examples/yam/run/button_probe.py
 
 Then press each button in turn and watch which index lights up.
 """
