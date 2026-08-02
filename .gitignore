@@ -61,3 +61,9 @@ sim_eval/outputs/
 
 # MuJoCo writes this next to the CWD on sim runs
 MUJOCO_LOG.TXT
+
+# Relay venv built inside the vendored vr-teleop-kit by setup_client_env.sh
+third_party/vr-teleop-kit/.venv/
+third_party/vr-teleop-kit/**/__pycache__/
+third_party/vr-teleop-kit/*.egg-info/
+third_party/vr-teleop-kit/src/*.egg-info/
