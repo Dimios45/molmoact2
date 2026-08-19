@@ -26,6 +26,9 @@ build/
 .venv/
 venv/
 env/
+# Python 3.12 venv for LeRobot conversion (lerobot needs >=3.12; the client
+# venv is 3.11). Built by examples/yam/run/setup_lerobot_env.sh.
+examples/yam/.venv-lerobot/
 
 # Secrets
 .env

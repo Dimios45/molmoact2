@@ -2,11 +2,14 @@
 # Install into the environment that drives the robot, e.g.:
 #     pip install -r examples/yam/requirements.txt
 #
-# Two deps are NOT on PyPI and must be installed separately:
-#   * i2rt   — YAM low-level motor/CAN driver:  https://github.com/i2rt-robotics/i2rt
-#   * lerobot (allenai molmoact2-policy branch) — only needed for the optional
-#     end-of-session dataset conversion:
-#       pip install "git+https://github.com/allenai/lerobot.git@molmoact2-policy"
+# i2rt (the YAM low-level motor/CAN driver) is NOT on PyPI and must be installed
+# separately: https://github.com/i2rt-robotics/i2rt
+#
+# lerobot is deliberately absent. It requires Python >= 3.12 while this
+# environment is 3.11 (pyrealsense2, i2rt), so it CANNOT be installed here --
+# `pip install lerobot` here yields a broken UNKNOWN-0.0.0. Dataset conversion
+# runs out of process in its own venv:
+#     examples/yam/run/setup_lerobot_env.sh
 
 numpy
 torch
@@ -22,6 +25,10 @@ omegaconf
 tyro
 pyzmq
 tqdm
+
+# Rollout replay in the Rerun viewer (examples/yam/view_rollout.py). Read-only,
+# offline: not used by the control loop.
+rerun-sdk>=0.35
 
 # RealSense camera SDK (needed unless you only run against pre-recorded obs).
 pyrealsense2

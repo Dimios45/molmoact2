@@ -9,6 +9,7 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import shutil
+import subprocess
 import threading
 import time
 from collections import deque
@@ -89,6 +90,20 @@ class EvalRolloutSaver:
     @property
     def num_steps(self) -> int:
         return len(self._buffer)
+
+    @property
+    def source_counts(self) -> Dict[str, int]:
+        """Steps per action source, e.g. ``{"policy": 480, "human": 120}``.
+
+        The HITL launcher reports the split in its episode summary: how much of
+        a rollout the operator had to drive is the number that says whether the
+        policy is improving.
+        """
+        counts: Dict[str, int] = {}
+        for rec in self._buffer:
+            key = str(rec.get("source", "policy"))
+            counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def add_step(
         self,
@@ -581,6 +596,67 @@ def move_rollout(rollout_dir: Path, label: str, base_save_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 # End-of-session LeRobot conversion
 # ---------------------------------------------------------------------------
+
+
+def convert_session_subprocess(
+    session_rollout_dirs: Sequence[Path],
+    output_dir: Path,
+    config_path: Optional[Path] = None,
+) -> Optional[Path]:
+    """Convert this session's rollouts by shelling out to the LeRobot venv.
+
+    ``convert_session_to_lerobot`` below does the same work in-process, but it
+    cannot run from the client venv: lerobot requires Python >= 3.12 and the
+    client venv is pinned to 3.11 for pyrealsense2 and i2rt. Importing it there
+    fails no matter what is installed, which is why the launchers call this
+    instead and the conversion lives in its own interpreter.
+
+    Returns the output directory on success, ``None`` if conversion did not run
+    (venv absent, or the converter exited non-zero). Either way the raw rollouts
+    on disk are already complete and untouched.
+    """
+    if not session_rollout_dirs:
+        return None
+
+    yam_dir = Path(__file__).resolve().parent
+    venv_python = yam_dir / ".venv-lerobot" / "bin" / "python"
+    converter = yam_dir / "convert_rollouts.py"
+
+    if not venv_python.is_file():
+        print(
+            "\n[session] LeRobot conversion skipped — the conversion venv does not exist.\n"
+            "  The raw rollouts are complete (episode.h5 + per-camera PNGs) and can be\n"
+            "  converted at any time. Build the venv once (see the LeRobot setup in\n"
+            "  examples/yam/README.md), then:\n"
+            "      examples/yam/run/convert_session.sh"
+        )
+        for path in session_rollout_dirs:
+            print(f"    {path}")
+        return None
+
+    cmd = [str(venv_python), str(converter), "--output-dir", str(output_dir)]
+    if config_path is not None:
+        cmd += ["--config", str(config_path)]
+    for path in session_rollout_dirs:
+        cmd += ["--rollout", str(path)]
+
+    print(f"\n[session] Converting {len(session_rollout_dirs)} rollouts to LeRobot v3.0 ...")
+    try:
+        # Inherit stdio so ffmpeg/lerobot progress shows live. A silent
+        # multi-minute subprocess is indistinguishable from a hang, and this
+        # step looking hung is exactly what used to prompt a Ctrl-C.
+        result = subprocess.run(cmd, check=False)
+    except OSError as exc:  # noqa: BLE001 — never lose rollouts to a spawn failure
+        print(f"[session] Could not start the converter: {exc}")
+        return None
+
+    if result.returncode != 0:
+        print(
+            f"[session] Conversion exited with code {result.returncode}. The raw rollouts\n"
+            "  are intact; retry with:  examples/yam/run/convert_session.sh"
+        )
+        return None
+    return output_dir
 
 
 def convert_session_to_lerobot(

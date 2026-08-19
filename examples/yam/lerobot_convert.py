@@ -56,6 +56,7 @@ Fixed to avoid OOM by using Lazy Loading of images.
 """
 
 import argparse
+import inspect
 import json
 import gc
 import shutil
@@ -182,11 +183,25 @@ def _load_episode_from_h5(ep_dir: Path, h5_path: Path) -> Dict[str, Any] | None:
         next_qpos = (
             np.asarray(f["next_state"][:], dtype=np.float32) if "next_state" in f else None
         )
+        # Who produced each step: "policy" or "human". The VR launcher tags
+        # teleop-driven steps "human", which is the DAgger signal -- without it
+        # a corrected episode is indistinguishable from an autonomous one.
+        # Rollouts recorded before the tag existed simply have no dataset here.
+        if "source" in f:
+            raw_src = f["source"][:]
+            source = np.array(
+                [1 if (x.decode() if isinstance(x, bytes) else str(x)) == "human" else 0
+                 for x in raw_src],
+                dtype=np.int64,
+            )
+        else:
+            source = np.zeros(len(qpos), dtype=np.int64)
 
     return {
         "task_description": instruction if instruction else None,
         "qpos": qpos,
         "next_qpos": next_qpos,
+        "source": source,
         "episode_length": len(qpos),
         "camera_paths": _load_camera_paths_from_dir(ep_dir),
     }
@@ -416,6 +431,15 @@ def create_lerobot_dataset_v30(
             # Keep identical ordering and naming to observation.state for 1:1 comparison in visualizers.
             "names": STATE_DIM_NAMES,
         },
+        # Who drove this step: 0 = policy, 1 = human teleop correction.
+        # Carried so a DAgger dataset can be filtered or reweighted at training
+        # time; frame-level filtering cannot happen at conversion because the
+        # video shards need contiguous frames.
+        "source": {
+            "dtype": "int64",
+            "shape": (1,),
+            "names": ["is_human"],
+        },
         # Image observations
     }
     for cam_name in camera_names:
@@ -425,7 +449,7 @@ def create_lerobot_dataset_v30(
             "names": image_dim_names,
         }
 
-    dataset = LeRobotDataset.create(
+    create_kwargs = dict(
         repo_id=repo_id,
         fps=fps,
         root=output_dir,
@@ -435,8 +459,27 @@ def create_lerobot_dataset_v30(
         image_writer_processes=image_writer_processes,
         image_writer_threads=image_writer_threads,
         batch_encoding_size=1,
-        vcodec=vcodec,
     )
+
+    # How the codec is passed moved between lerobot releases: older ones took a
+    # bare `vcodec=` on create(), 0.5.x wants a VideoEncoderConfig under
+    # `camera_encoder=`. Inspect rather than guess, so this works on both and
+    # fails loudly rather than silently encoding with the wrong codec.
+    create_params = inspect.signature(LeRobotDataset.create).parameters
+    if "vcodec" in create_params:
+        create_kwargs["vcodec"] = vcodec
+    elif "camera_encoder" in create_params:
+        from lerobot.configs.video import VideoEncoderConfig
+
+        create_kwargs["camera_encoder"] = VideoEncoderConfig(vcodec=vcodec)
+    else:
+        raise RuntimeError(
+            "This lerobot release exposes no way to select a video codec on "
+            f"LeRobotDataset.create() (params: {sorted(create_params)}). "
+            "Update this call site."
+        )
+
+    dataset = LeRobotDataset.create(**create_kwargs)
 
     for ep_idx, ep_data in enumerate(tqdm.tqdm(episodes, desc="Processing Episodes")):
         qpos = ep_data["qpos"]
@@ -455,9 +498,14 @@ def create_lerobot_dataset_v30(
 
         for f_idx in trange(start_idx, usable_len, leave=False, desc=f"Frames (ep {ep_idx})"):
 
+            src = ep_data.get("source")
             frame_data = {
                 "observation.state": qpos[f_idx],
                 "action": actions[f_idx],
+                "source": np.array(
+                    [int(src[f_idx]) if src is not None and f_idx < len(src) else 0],
+                    dtype=np.int64,
+                ),
                 "task": global_task,
             }
 
