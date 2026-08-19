@@ -63,6 +63,14 @@ Also included: hardware diagnostics (per-motor fault codes, CAN-channel
 identification), transport benchmarks, and safety layers (motion confirmation,
 per-step joint clamp, validated action chunks, parked shutdown).
 
+Rollouts are saved as PNGs plus an HDF5 trajectory, and from there:
+
+| | |
+|---|---|
+| `examples/yam/view_rollout.py` | replay one in the [Rerun](https://rerun.io/) viewer — 3 camera streams, 14 joint traces, and every policy↔human handoff on a shared timeline |
+| `examples/yam/run/convert_session.sh` | convert a session to a [LeRobot v3.0](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3) dataset, ready to train on |
+| `examples/yam/run/push_dataset.sh` | publish that dataset to the Hugging Face Hub, private by default |
+
 `vr-teleop-kit` is vendored at `third_party/vr-teleop-kit/`, so no second
 checkout is needed. The only external dependencies are the `i2rt` driver, the
 checkpoint, and `adb` for the Quest USB tunnel.

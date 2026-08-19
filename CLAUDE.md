@@ -16,7 +16,11 @@ This is a fork of the MolmoAct2 release repo. Upstream provides the inference se
 - `examples/yam/launch_molmoact_inference.py` — autonomous rollouts with action-chunk prefetch.
 - `examples/yam/launch_yaml_eval_molmoact_vr.py` — the same loop with Meta Quest pause/teleoperate/resume.
 - `examples/yam/launch_yaml_eval_molmoact.py` — the original upstream launcher, kept because both of the above import `_build_env` from it.
-- `examples/yam/run/` — entry-point scripts (`start_server.sh`, `run_inference.sh`, `run_hitl.sh`, `setup_client_env.sh`) and hardware tools (`arm_health.py`, `whoami_arm.py`, `bench_*.py`, `button_probe.py`).
+- `examples/yam/view_rollout.py` — replay a saved rollout in the Rerun viewer (3 camera streams, 14 joint traces, policy/human handoffs).
+- `examples/yam/convert_rollouts.py` — LeRobot v3.0 conversion CLI. Runs in `examples/yam/.venv-lerobot` (Python 3.12), not the client venv.
+- `examples/yam/push_dataset.py` — publish a converted dataset to the HF Hub. Depends only on `huggingface_hub`, so it runs in the client venv; keep it free of `lerobot` imports.
+- `examples/yam/session_log.py` — shared terminal readout, persistent session log, and hardware-fault classification for both launchers.
+- `examples/yam/run/` — entry-point scripts (`start_server.sh`, `run_inference.sh`, `run_hitl.sh`, `setup_client_env.sh`, `convert_session.sh`, `push_dataset.sh`) and hardware tools (`arm_health.py`, `whoami_arm.py`, `bench_*.py`, `button_probe.py`).
 - `third_party/vr-teleop-kit/` — vendored verbatim from vovw/vr-teleop-kit, Apache 2.0. **Do not edit in place**; fix upstream and re-vendor per its `VENDORED.md`.
 
 Untracked but kept locally:
@@ -55,6 +59,29 @@ EPISODES=5 EPISODE_TIME=300 examples/yam/run/run_inference.sh          # autonom
 EPISODES=3 EPISODE_TIME=180 examples/yam/run/run_hitl.sh               # Quest human-in-the-loop
 examples/yam/.venv/bin/python examples/yam/run/arm_health.py           # per-motor faults/current/temps
 examples/yam/.venv/bin/python examples/yam/run/whoami_arm.py --channel can0   # which arm is on a channel
+examples/yam/.venv/bin/python examples/yam/view_rollout.py --save out.rrd      # replay a rollout in Rerun
+```
+
+LeRobot conversion has its own venv (`examples/yam/.venv-lerobot`, Python 3.12):
+
+```bash
+# Build the venv once (~7 GB). --no-config escapes this repo's CUDA-12.1 torch
+# index, without which lerobot's deps are unresolvable; the [dataset] extra is
+# required or `import lerobot.datasets` raises at the first conversion call.
+uv venv --python 3.12 examples/yam/.venv-lerobot
+uv pip install --no-config --python examples/yam/.venv-lerobot/bin/python \
+    "lerobot[dataset] @ git+https://github.com/allenai/lerobot.git@molmoact2-policy" \
+    h5py pillow numpy tqdm omegaconf huggingface_hub
+
+examples/yam/run/convert_session.sh --dry-run          # what would be converted
+examples/yam/run/convert_session.sh                    # write the v3.0 dataset
+```
+
+Publishing runs in the same venv (lerobot already pulls `huggingface_hub`):
+
+```bash
+REPO_ID=you/yam-eval examples/yam/run/push_dataset.sh --dry-run
+REPO_ID=you/yam-eval examples/yam/run/push_dataset.sh
 ```
 
 There is no test suite or linter wired up in this repo. Validate changes to the YAM client in sim (`SIM=1`) before hardware; the i2rt MuJoCo backend needs no CAN and no arms.
@@ -108,3 +135,9 @@ The MolmoAct2 checkpoints were not released with `bfloat16` or local-snapshot lo
 - **cv2 here is a Qt5 build that calls `abort()` when it cannot reach a display**, killing the process mid-rollout and leaving the arms wherever they were. Guard any new window with `_display_available()`.
 - **i2rt's control thread is non-daemon and only stops inside `close()`.** `threading._shutdown()` joins it *before* `atexit` runs, so cleanup must happen explicitly at the end of `main()`, and the leave-energized path exits via `os._exit(0)`.
 - The launchers must keep working headless and in sim: `SIM=1` is the only pre-hardware test available.
+- **`lerobot` can never be imported by the launchers.** It requires Python ≥3.12 and the client venv is pinned to 3.11 for `pyrealsense2`/`i2rt`. Conversion goes through `eval_utils.convert_session_subprocess`, which shells out to `examples/yam/.venv-lerobot`. `convert_session_to_lerobot` (in-process) is kept for callers that already have a 3.12 environment — don't wire it back into a launcher.
+- **A mid-episode exception must flush the rollout before anything else.** A CAN fault once unwound past the handler and took a 3278-step trajectory with it. `session_log.is_hardware_fault` then decides whether to stop the session (robot/CAN) or continue (policy/network); the markers list is deliberately broad, since a false stop is cheap and a false continue drives a broken bus.
+- **Per-call client logging is off by default** (`MOLMOACT_VERBOSE=1` restores it). `MolmoAct.last_latency` carries the numbers instead, and `session_log.log_chunk` renders one line per chunk. If you add logging to the client, route it through `self.log`, not `self.logger`, and add it to **both** `MolmoAct` and `MolmoActLocal`.
+- **`lerobot_convert.py` is pinned to no single lerobot version.** The codec argument moved between releases: older `LeRobotDataset.create()` took `vcodec=`, 0.5.x wants `camera_encoder=VideoEncoderConfig(vcodec=...)`. The call site inspects the signature and raises if neither exists, rather than silently encoding with the wrong codec. Verified against lerobot 0.5.2.
+- **Publishing lives in the conversion venv**, since `lerobot` already depends on `huggingface_hub`. `push_dataset.py` nonetheless imports no `lerobot` — keep it that way, so `run/push_dataset.sh` can fall back to the client venv for a dataset converted elsewhere. It validates `meta/info.json` before uploading, because `finalize()` writes it last and a truncated dataset on the Hub looks valid until training fails.
+- Session logs and helper logs go to `{storage.base_dir}/data/{task_directory}/logs/`, never `/tmp` — a reboot wipes `/tmp`, and the session worth diagnosing is the one that ended in a forced power-off. The tee in `session_log` wraps `sys.stdout` rather than piping through shell `tee`, because the instruction prompt and the HITL launcher's cbreak keypress both need a real tty.
