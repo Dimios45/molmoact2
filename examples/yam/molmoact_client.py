@@ -61,6 +61,10 @@ DEFAULT_NUM_STEPS = 10
 ACTION_HORIZON = 30
 
 
+def _noop(*_args: Any, **_kwargs: Any) -> None:
+    """Swallow a log call. Used for per-inference detail when not verbose."""
+
+
 def _maybe_jpeg(arr: Any, quality: int) -> Any:
     """Return ``arr`` JPEG-encoded as a 1-D uint8 array, or unchanged if
     ``quality <= 0``.
@@ -154,6 +158,11 @@ class MolmoAct(PolicyBase):
         swap_arms: Optional[bool] = None,
     ):
         self.logger = get_molmoact_logger()
+        # Per-call detail is off by default: a chatty client emitted ~15 lines
+        # per inference, which buried the episode's own progress. MOLMOACT_VERBOSE=1
+        # restores it for debugging a single call.
+        self.verbose = os.environ.get("MOLMOACT_VERBOSE", "0") not in ("0", "false", "False")
+        self.log = self.logger.info if self.verbose else _noop
         self.url = _normalize_server_url(server)
         self.multi_views = True
         # 30 = the checkpoint's max_action_horizon (config.json), and what the
@@ -203,19 +212,19 @@ class MolmoAct(PolicyBase):
         return self.action_horizon
 
     def prepare_input(self, obs, instruction):
-        self.logger.info("Preparing input for MolmoAct inference")
-        self.logger.info(f"Instruction: '{instruction}'")
-        # self.logger.info(f"Camera keys - {obs['left_camera_rgb']}, {obs['front_camera_rgb']}, {obs['right_camera_rgb']}")
-        self.logger.info(f"State: {obs['joint_positions']}")
+        self.log("Preparing input for MolmoAct inference")
+        self.log(f"Instruction: '{instruction}'")
+        # self.log(f"Camera keys - {obs['left_camera_rgb']}, {obs['front_camera_rgb']}, {obs['right_camera_rgb']}")
+        self.log(f"State: {obs['joint_positions']}")
 
         try:
             # Log image information
             if hasattr(obs['left_camera_rgb'], 'shape'):
-                self.logger.info(f"Left image shape: {obs['left_camera_rgb'].shape}")
+                self.log(f"Left image shape: {obs['left_camera_rgb'].shape}")
             if hasattr(obs['front_camera_rgb'], 'shape'):
-                self.logger.info(f"Front image shape: {obs['front_camera_rgb'].shape}")
+                self.log(f"Front image shape: {obs['front_camera_rgb'].shape}")
             if hasattr(obs['right_camera_rgb'], 'shape'):
-                self.logger.info(f"Right image shape: {obs['right_camera_rgb'].shape}")
+                self.log(f"Right image shape: {obs['right_camera_rgb'].shape}")
 
             input_dict = {
                 "left_camera_rgb": obs["left_camera_rgb"],
@@ -225,7 +234,7 @@ class MolmoAct(PolicyBase):
                 "state": obs["joint_positions"]
             }
 
-            self.logger.info("Input preparation completed successfully")
+            self.log("Input preparation completed successfully")
             return input_dict
 
         except KeyError as e:
@@ -236,26 +245,26 @@ class MolmoAct(PolicyBase):
             raise
 
     def inference(self, input_dict):
-        self.logger.info("Starting MolmoAct inference")
+        self.log("Starting MolmoAct inference")
 
         try:
             images = [input_dict["left_camera_rgb"], input_dict["front_camera_rgb"], input_dict["right_camera_rgb"]]
             lang = input_dict["instruction"]
             state = input_dict["state"]
 
-            self.logger.info(f"Processing instruction: '{lang}'")
-            self.logger.info(f"Number of images: {len(images)}")
-            self.logger.info(f"Number of joints: {len(state)}")
+            self.log(f"Processing instruction: '{lang}'")
+            self.log(f"Number of images: {len(images)}")
+            self.log(f"Number of joints: {len(state)}")
 
             start_time = time.time()
             response = self.send_request(images, lang, state, self.url)
             request_time = time.time() - start_time
 
-            self.logger.info(f"Server request completed in {request_time:.3f}s")
-            self.logger.info(f"Raw actions received: {len(response['actions'])} actions")
+            self.log(f"Server request completed in {request_time:.3f}s")
+            self.log(f"Raw actions received: {len(response['actions'])} actions")
 
             # processed_actions = self.prepare_output(actions)
-            # self.logger.info(f"Processed {len(processed_actions)} actions")
+            # self.log(f"Processed {len(processed_actions)} actions")
 
             return response
 
@@ -264,21 +273,21 @@ class MolmoAct(PolicyBase):
             raise
 
     # def prepare_output(self, raw_actions):
-    #     self.logger.info("Preparing output actions")
+    #     self.log("Preparing output actions")
 
     #     try:
     #         result_actions = raw_actions.copy()
 
     #         if self.invert_gripper:
-    #             self.logger.info("Applying gripper inversion")
+    #             self.log("Applying gripper inversion")
     #             for i in range(len(raw_actions)):
     #                 action = raw_actions[i]
     #                 result_actions[i] = invert_gripper(action)
     #                 self.logger.debug(f"Action {i}: gripper value inverted")
     #         else:
-    #             self.logger.info("No gripper inversion applied")
+    #             self.log("No gripper inversion applied")
 
-    #         self.logger.info(f"Output preparation completed: {len(result_actions)} actions")
+    #         self.log(f"Output preparation completed: {len(result_actions)} actions")
     #         return result_actions
 
     #     except Exception as e:
@@ -290,14 +299,14 @@ class MolmoAct(PolicyBase):
         Send the captured image and instruction to the inference server using json_numpy.
         Returns the action output as received from the server.
         """
-        self.logger.info(f"Sending request to server: {server_url}")
+        self.log(f"Sending request to server: {server_url}")
 
         try:
             if not self.multi_views:
-                self.logger.info("Using single view mode")
+                self.log("Using single view mode")
                 # Convert PIL image to a NumPy array
                 image_np = np.array(images[0])
-                self.logger.info(f"Single image shape: {image_np.shape}")
+                self.log(f"Single image shape: {image_np.shape}")
 
                 # Prepare the payload with the image and instruction from the script
                 payload = {
@@ -306,15 +315,15 @@ class MolmoAct(PolicyBase):
                     "state" : state
                 }
             else:
-                self.logger.info("Using multi-view mode")
+                self.log("Using multi-view mode")
                 # Convert PIL image to a NumPy array
                 left_img_np = np.array(images[0])
                 front_img_np = np.array(images[1])
                 right_img_np = np.array(images[2])
 
-                self.logger.info(f"Left image shape: {left_img_np.shape}")
-                self.logger.info(f"Front image shape: {front_img_np.shape}")
-                self.logger.info(f"Right image shape: {right_img_np.shape}")
+                self.log(f"Left image shape: {left_img_np.shape}")
+                self.log(f"Front image shape: {front_img_np.shape}")
+                self.log(f"Right image shape: {right_img_np.shape}")
 
                 # Prepare the payload with the image and instruction from the script.
                 # Frames are JPEG-encoded when self.jpeg_quality > 0 (see
@@ -331,22 +340,22 @@ class MolmoAct(PolicyBase):
                     "enable_cuda_graph": self.cuda_graph,
                 }
 
-            self.logger.info("Preparing HTTP request")
+            self.log("Preparing HTTP request")
             headers = {"Content-Type": "application/json"}
 
             # Serialize payload
             start_time = time.time()
             serialized_payload = json_numpy.dumps(payload)
             serialize_time = time.time() - start_time
-            self.logger.info(f"Payload serialized in {serialize_time:.3f}s")
+            self.log(f"Payload serialized in {serialize_time:.3f}s")
 
             # Send request
             start_time = time.time()
             response = self.session.post(server_url, headers=headers, data=serialized_payload)
             request_time = time.time() - start_time
 
-            self.logger.info(f"HTTP request completed in {request_time:.3f}s")
-            self.logger.info(f"Response status code: {response.status_code}")
+            self.log(f"HTTP request completed in {request_time:.3f}s")
+            self.log(f"Response status code: {response.status_code}")
 
             if response.status_code != 200:
                 error_msg = f"Server error: {response.text}"
@@ -358,7 +367,7 @@ class MolmoAct(PolicyBase):
             start_time = time.time()
             response_data = json_numpy.loads(response.text)
             parse_time = time.time() - start_time
-            self.logger.info(f"Response parsed in {parse_time:.3f}s")
+            self.log(f"Response parsed in {parse_time:.3f}s")
 
             # Validate before anything can be commanded to the arm: a server
             # error or numerical blow-up must not reach the motors as NaNs.
@@ -366,14 +375,19 @@ class MolmoAct(PolicyBase):
                 acts = _validate_actions(response_data["actions"])
                 # Unswap so the launcher still applies [left, right] to the arms.
                 response_data["actions"] = _swap_arm_halves(acts) if self.swap_arms else acts
-                if (server_dt := response_data.get("dt_ms")) is not None:
-                    self.logger.info(
-                        f"Server compute {float(server_dt) / 1000.0:.3f}s of "
-                        f"{request_time:.3f}s round trip "
-                        f"(transport {request_time - float(server_dt) / 1000.0:.3f}s)"
-                    )
+                # One line per inference, so a long episode stays readable. The
+                # GPU/transport split is the number that actually diagnoses a
+                # slow call, so it is on the summary rather than behind verbose.
+                gpu_s = float(response_data.get("dt_ms") or 0.0) / 1000.0
+                self.last_latency = {
+                    "round_trip_s": request_time,
+                    "gpu_s": gpu_s,
+                    "transport_s": max(0.0, request_time - gpu_s),
+                    "payload_mb": len(serialized_payload) / 1e6,
+                    "n_actions": int(acts.shape[0]),
+                }
 
-            self.logger.info("Server request completed successfully")
+            self.log("Server request completed successfully")
             return response_data
 
         except requests.exceptions.ConnectionError as e:
@@ -569,6 +583,10 @@ class MolmoActLocal(PolicyBase):
         warmup: bool = True,
     ) -> None:
         self.logger = get_molmoact_logger()
+        # Same quiet-by-default detail logging as MolmoAct; MOLMOACT_VERBOSE=1
+        # restores the per-call chatter.
+        self.verbose = os.environ.get("MOLMOACT_VERBOSE", "0") not in ("0", "false", "False")
+        self.log = self.logger.info if self.verbose else _noop
         self.multi_views = True
         # 30 = the checkpoint's max_action_horizon (config.json), and what the
         # reference deployment runs (--actions_per_chunk 30). The server returns
@@ -588,7 +606,7 @@ class MolmoActLocal(PolicyBase):
                 f"dtype must be one of {sorted(dtype_map)}, got {dtype!r}"
             )
 
-        self.logger.info(
+        self.log(
             f"MolmoActLocal: loading {repo_id} (device={device}, dtype={dtype})"
         )
         self.policy = _LocalPolicy(
@@ -597,7 +615,7 @@ class MolmoActLocal(PolicyBase):
             dtype=dtype_map[dtype],
             enable_cuda_graph=self.enable_cuda_graph,
         )
-        self.logger.info(
+        self.log(
             f"MolmoActLocal ready. action_horizon={self.action_horizon}, "
             f"num_steps={self.num_steps}, enable_cuda_graph={self.enable_cuda_graph}"
         )
@@ -606,7 +624,7 @@ class MolmoActLocal(PolicyBase):
             self._warmup()
 
     def _warmup(self) -> None:
-        self.logger.info("MolmoActLocal warmup ...")
+        self.log("MolmoActLocal warmup ...")
         t0 = time.time()
         dummy = np.zeros((180, 320, 3), dtype=np.uint8)
         try:
@@ -622,13 +640,13 @@ class MolmoActLocal(PolicyBase):
         except Exception:
             self.logger.exception("MolmoActLocal warmup failed (continuing)")
             return
-        self.logger.info(f"MolmoActLocal warmup OK ({time.time() - t0:.1f}s)")
+        self.log(f"MolmoActLocal warmup OK ({time.time() - t0:.1f}s)")
 
     def get_action_horizon(self) -> int:
         return self.action_horizon
 
     def prepare_input(self, obs: dict, instruction: str) -> dict:
-        self.logger.info(
+        self.log(
             f"Preparing input for MolmoActLocal (instruction: '{instruction}')"
         )
         try:
@@ -654,7 +672,7 @@ class MolmoActLocal(PolicyBase):
             num_steps=self.num_steps,
             enable_cuda_graph=self.enable_cuda_graph,
         )
-        self.logger.info(
+        self.log(
             f"Local inference completed in {time.time() - t0:.3f}s "
             f"({len(actions)} actions)"
         )
