@@ -37,7 +37,7 @@ from eval_utils import (
     EvalRolloutSaver,
     LiveCameraView,
     RolloutOutcome,
-    convert_session_to_lerobot,
+    convert_session_subprocess,
     move_rollout,
     prompt_instruction,
     resolve_label,
@@ -115,6 +115,10 @@ def _build_env(
     * ``false`` -> open ``RealSenseCamera`` objects in-process (legacy path).
     """
     left_cfg = OmegaConf.to_container(OmegaConf.load(args.left_config_path), resolve=True)
+    # Remember where the config came from: the out-of-process LeRobot converter
+    # reads its fps/vcodec/action_mode defaults from the same file, so it must
+    # be told which one this session actually used rather than guessing.
+    left_cfg["_config_path"] = str(args.left_config_path)
     bimanual = args.right_config_path is not None
     right_cfg = (
         OmegaConf.to_container(OmegaConf.load(args.right_config_path), resolve=True)
@@ -385,33 +389,23 @@ def _convert_if_any(
     session_timestamp: str,
     left_cfg: Dict[str, Any],
 ) -> None:
-    """Best-effort LeRobot conversion of this session's labeled rollouts."""
+    """Best-effort LeRobot conversion of this session's labeled rollouts.
+
+    Runs out of process in examples/yam/.venv-lerobot — see
+    convert_session_subprocess for why it cannot happen in this interpreter.
+    """
     if not labeled_rollouts:
         print("\n[session] No labeled rollouts this session — nothing to convert.")
         return
 
-    lerobot_cfg = left_cfg.get("lerobot", {}) or {}
     output_dir = base_save_dir / "eval_lerobot_v30" / session_timestamp
-    print(
-        f"\n[session] Converting {len(labeled_rollouts)} labeled rollouts "
-        f"to LeRobot v3.0 at {output_dir} ..."
+    result = convert_session_subprocess(
+        session_rollout_dirs=labeled_rollouts,
+        output_dir=output_dir,
+        config_path=Path(left_cfg["_config_path"]) if left_cfg.get("_config_path") else None,
     )
-    try:
-        convert_session_to_lerobot(
-            session_rollout_dirs=labeled_rollouts,
-            output_dir=output_dir,
-            fps=int(lerobot_cfg.get("fps", left_cfg.get("hz", 30))),
-            robot_type=str(lerobot_cfg.get("robot_type", "molmoact_dual_arm")),
-            repo_id=str(lerobot_cfg.get("hf_repo_id", "local/eval_session")),
-            action_mode=str(lerobot_cfg.get("action_mode", "next_joint_fields")),
-            vcodec=str(lerobot_cfg.get("vcodec", "libsvtav1")),
-            sanitize_online_viz_meta=bool(lerobot_cfg.get("sanitize_online_viz_meta", True)),
-            image_writer_processes=int(lerobot_cfg.get("image_writer_processes", 0)),
-            image_writer_threads=int(lerobot_cfg.get("image_writer_threads", 0)),
-            parallel_encoding=bool(lerobot_cfg.get("parallel_encoding", True)),
-        )
-    except Exception as exc:  # noqa: BLE001 — keep raw rollouts even if conversion fails
-        logger.exception("LeRobot conversion failed: %s", exc)
+    if result is not None:
+        print(f"[session] LeRobot v3.0 dataset: {result}")
 
 
 # ---------------------------------------------------------------------------

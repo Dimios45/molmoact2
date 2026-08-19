@@ -33,7 +33,11 @@ RELAY_BIN="$VR_KIT/.venv/bin/vr-teleop-relay"
 VIEW_PY="$VR_KIT/.venv/bin/python"
 LEFT_CFG="$ROOT/examples/yam/configs/yam_left.yaml"
 RIGHT_CFG="$ROOT/examples/yam/configs/yam_right.yaml"
-LOG=/tmp/molmoact-run; mkdir -p "$LOG"
+# Helper logs go beside the rollouts, not in /tmp: a session that ends in a
+# forced power-off is exactly the one whose logs you want, and a reboot clears
+# /tmp. One timestamped directory per run, next to the episode data.
+LOG="$ROOT/yam_eval_runs/data/session/logs/run_$(date +%Y%m%d_%H%M%S)"
+mkdir -p "$LOG"
 
 EPISODES="${EPISODES:-1}"
 EPISODE_TIME="${EPISODE_TIME:-0}"   # counts autonomous policy time only
@@ -67,6 +71,7 @@ trap cleanup EXIT INT TERM
 wait_port() { local h=$1 p=$2 t=${3:-40} i=0; echo -n "  waiting $h:$p "; while (( i < t*2 )); do timeout 1 bash -c ">/dev/tcp/$h/$p" 2>/dev/null && { echo OK; return 0; }; echo -n .; sleep 0.5; ((i++)); done; echo TIMEOUT; return 1; }
 
 echo "MolmoAct2 server : $MOLMOACT_SERVER"
+echo "Helper logs      : $LOG"
 srv="${MOLMOACT_SERVER#*://}"; srv="${srv%%/*}"
 wait_port "${srv%%:*}" "${srv##*:}" 5 || echo "  WARN: server not reachable — start it on the GPU box first."
 

@@ -49,7 +49,7 @@ from eval_utils import (
     EvalRolloutSaver,
     LiveCameraView,
     RolloutOutcome,
-    convert_session_to_lerobot,
+    convert_session_subprocess,
     move_rollout,
     prompt_instruction,
     resolve_label,
@@ -58,6 +58,12 @@ from gello_min.env import RobotEnv
 from gello_min.launch_utils import move_to_park_position, move_to_start_position
 from gello_min.logging_utils import log_collect_demos
 from molmoact_client import MolmoAct, MolmoActLocal
+from session_log import (
+    format_duration,
+    is_hardware_fault,
+    log_chunk,
+    start_session_log,
+)
 
 from launch_yaml_eval_molmoact import _build_env, dynamic_smoothing
 
@@ -83,6 +89,7 @@ _right_cfg: Optional[Dict[str, Any]] = None
 _teleop: Optional[BiQuestTeleoperator] = None
 _cleanup_done: bool = False
 _motion_armed: bool = False  # set True only after motion is confirmed/started
+_already_parked: bool = False  # set once the arms are at the rest pose
 _power_off_on_exit: bool = False  # set from --power-off-on-exit
 POWER_OFF_GRACE_S = 3.0  # seconds to cancel de-energizing with Ctrl-C
 
@@ -95,8 +102,13 @@ def _display_available() -> bool:
     "qt.qpa.xcb: could not connect to display". That is unrecoverable from
     Python, so the only safe approach is to look before opening a window.
     """
-    if os.environ.get("WAYLAND_DISPLAY"):
-        return True
+    # WAYLAND_DISPLAY is deliberately NOT accepted on its own: this cv2 ships a
+    # single Qt platform plugin, libqxcb.so, so it can only ever talk X11. On a
+    # Wayland session it reaches the display through XWayland, which is exactly
+    # what setting DISPLAY indicates. Treating WAYLAND_DISPLAY as sufficient
+    # made this function return True on a Wayland desktop with no DISPLAY, and
+    # cv2 then abort()ed mid-rollout -- the precise failure this guard exists to
+    # prevent.
     disp = os.environ.get("DISPLAY", "")
     if not disp:
         return False
@@ -104,6 +116,27 @@ def _display_available() -> bool:
     if m:  # local display -- require the socket to actually exist
         return Path(f"/tmp/.X11-unix/X{m.group(1)}").exists()
     return True  # remote form like host:0; assume reachable
+
+
+def _park_now() -> None:
+    """Ramp the arms to the rest pose as soon as the last episode ends.
+
+    Called before the LeRobot conversion, which takes minutes: parking
+    afterwards left both arms holding the last policy pose for the whole
+    encode, which is needless load on the joints (the elbows pull several amps)
+    and needless risk with nobody watching. The arms reach a safe, low-effort
+    pose first; the encode then happens with the robot already settled.
+    """
+    global _already_parked
+    if _already_parked or _env is None or not _motion_armed:
+        return
+    print("\nParking robot at the rest pose...")
+    try:
+        move_to_park_position(_env, _bimanual, _left_cfg, _right_cfg)
+        _already_parked = True
+        print("Arms at the rest pose, holding.")
+    except Exception as exc:  # noqa: BLE001 — never let parking lose the dataset
+        logger.warning("Parking failed: %s", exc)
 
 
 def _park_robot() -> None:
@@ -134,11 +167,15 @@ def _park_robot() -> None:
         except Exception as exc:  # noqa: BLE001 — best-effort cleanup
             logger.warning("Power-off failed: %s", exc)
         return
-    print("Parking robot at the rest pose...")
-    try:
-        move_to_park_position(_env, _bimanual, _left_cfg, _right_cfg)
-    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-        logger.warning("Parking failed: %s", exc)
+    if _already_parked:
+        # The session parked before converting, so there is nothing to move.
+        print("Arms already at the rest pose.")
+    else:
+        print("Parking robot at the rest pose...")
+        try:
+            move_to_park_position(_env, _bimanual, _left_cfg, _right_cfg)
+        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+            logger.warning("Parking failed: %s", exc)
 
     if not _power_off_on_exit:
         # Leave the motors enabled so both arms hold the rest pose and stay in
@@ -226,6 +263,17 @@ class Args:
 
     num_episodes: Annotated[int, tyro.conf.arg(aliases=("-n",))] = 1
     """How many episodes (rollouts) to run in this session."""
+
+    count_human_time: bool = False
+    """Charge time spent paused/correcting against --episode-time-s.
+
+    By default --episode-time-s counts autonomous policy time only, so a
+    correction can never time an episode out mid-intervention and the wall
+    duration of a rollout is unbounded. With this flag the budget becomes the
+    whole rollout: 120 s means 120 s of policy AND correction combined, not
+    120 s of each. The pause button keeps working right up to the moment the
+    budget runs out -- the rollout simply ends, it never force-resumes, so the
+    operator never loses the ability to intervene."""
 
     episode_time_s: float = 0.0
     """Wall-clock limit for a single episode, in seconds. 0 = no limit (run
@@ -424,6 +472,7 @@ def run_one_rollout_vr(
     max_joint_step_rad: float = 0.0,
     viewer_publish: bool = False,
     episode_time_s: float = 0.0,
+    count_human_time: bool = False,
 ) -> RolloutOutcome:
     """Execute one rollout with a pause/teleoperate/resume state machine.
 
@@ -450,6 +499,8 @@ def run_one_rollout_vr(
     # operator spends paused correcting the arm is deliberately free, so a long
     # intervention can never time the episode out mid-correction.
     policy_time_s = 0.0
+    # Wall time spent paused/correcting, bounded by --human-time-budget-s.
+    human_time_s = 0.0
 
     while total_policy_steps < max_steps:
         pause_btn = teleop.is_pause_pressed()
@@ -462,16 +513,17 @@ def run_one_rollout_vr(
                 teleop.seed_qpos_from_obs(seed)
                 teleop.publish_state()
                 mode = "paused"
-                logger.info(
-                    "[vr] PAUSED at policy step %d — hold grip to teleoperate",
-                    total_policy_steps,
+                print(
+                    f"\n  >> PAUSED at step {total_policy_steps} — hold grip to teleoperate,"
+                    " right-B to resume",
+                    flush=True,
                 )
             else:
                 mode = "policy"
                 action_chunk = None  # force a fresh policy.inference() next tick
                 chunk_offset = 0
                 teleop.publish_state()
-                logger.info("[vr] RESUMING policy control at step %d", total_policy_steps)
+                print(f"  >> RESUMED policy control at step {total_policy_steps}\n", flush=True)
 
         if mode == "paused":
             t0 = time.perf_counter()
@@ -503,12 +555,25 @@ def run_one_rollout_vr(
             elapsed = time.perf_counter() - t0
             if elapsed < teleop_period_s:
                 time.sleep(teleop_period_s - elapsed)
+            spent = time.perf_counter() - t0
+            human_time_s += spent
+            if count_human_time:
+                # One budget for the whole rollout: correcting spends it too.
+                policy_time_s += spent
+                if episode_time_s > 0 and policy_time_s >= episode_time_s:
+                    print(
+                        f"\n  >> episode budget spent while correcting "
+                        f"({policy_time_s:.0f}s of {episode_time_s:.0f}s, "
+                        f"{human_time_s:.0f}s of it human) — ending rollout."
+                    )
+                    return RolloutOutcome(end_reason="timeout", last_step=total_policy_steps)
             continue
 
         # ---- mode == "policy" ----
         if episode_time_s > 0 and policy_time_s >= episode_time_s:
-            logger.info(
-                "[vr] episode time budget reached (%.1fs of autonomous policy)", policy_time_s
+            print(
+                f"  episode budget reached: {policy_time_s:.0f}s of "
+                + ("policy + human time" if count_human_time else "autonomous policy time")
             )
             return RolloutOutcome(end_reason="timeout", last_step=total_policy_steps)
         tick_t0 = time.perf_counter()
@@ -516,12 +581,18 @@ def run_one_rollout_vr(
         if action_chunk is None:
             obs_for_policy = env.get_obs()
             input_dict = policy.prepare_input(obs_for_policy, instruction)
-            t0 = time.time()
             action_chunk, paused_during = _infer_watching_pause(policy, input_dict, teleop)
             chunk_offset = 0
-            log_collect_demos(
-                f"Policy inference {time.time() - t0:.3f}s ({len(action_chunk)} actions)",
-                "data_info",
+            # Same readout as the autonomous launcher, plus how much of the
+            # episode budget the operator has left. Paused time is free, so the
+            # remaining budget only ticks down under policy control.
+            budget_left = (episode_time_s - policy_time_s) if episode_time_s > 0 else 0.0
+            log_chunk(
+                policy,
+                total_policy_steps,
+                max_steps,
+                time.perf_counter() + budget_left if episode_time_s > 0 else None,
+                episode_time_s,
             )
             # Honor a pause pressed *during* the (multi-second) inference call:
             # drop into paused/teleop mode instead of executing the fresh chunk.
@@ -533,9 +604,10 @@ def run_one_rollout_vr(
                 action_chunk = None
                 chunk_offset = 0
                 last_pause_btn = teleop.is_pause_pressed()  # avoid a spurious rising edge
-                logger.info(
-                    "[vr] PAUSED (right-B during inference) at policy step %d — hold grip to teleoperate",
-                    total_policy_steps,
+                print(
+                    f"\n  >> PAUSED (right-B during inference) at step {total_policy_steps}"
+                    " — hold grip to teleoperate",
+                    flush=True,
                 )
                 continue
 
@@ -595,6 +667,7 @@ def run_session_vr(
     max_joint_step_rad: float = 0.0,
     viewer_publish: bool = False,
     episode_time_s: float = 0.0,
+    count_human_time: bool = False,
 ) -> None:
     """Drive ``num_rollouts`` rollouts with VR pause/teleop/resume; convert the
     labeled set to LeRobot at the end. Catches ``KeyboardInterrupt`` so an
@@ -650,23 +723,61 @@ def run_session_vr(
             print(f"  rollout_dir: {rollout_dir}")
             print("  VR: right-B pauses the policy; hold grip to teleoperate; right-B resumes.")
 
-            outcome = run_one_rollout_vr(
-                env=env,
-                policy=policy,
-                saver=saver,
-                instruction=instruction,
-                rollout_idx=rollout_idx,
-                num_rollouts=num_rollouts,
-                max_steps=max_steps,
-                live_view=live_view,
-                teleop=teleop,
-                teleop_period_s=teleop_period_s,
-                max_joint_step_rad=max_joint_step_rad,
-                viewer_publish=viewer_publish,
-                episode_time_s=episode_time_s,
-            )
+            rollout_t0 = time.perf_counter()
+            try:
+                outcome = run_one_rollout_vr(
+                    env=env,
+                    policy=policy,
+                    saver=saver,
+                    instruction=instruction,
+                    rollout_idx=rollout_idx,
+                    num_rollouts=num_rollouts,
+                    max_steps=max_steps,
+                    live_view=live_view,
+                    teleop=teleop,
+                    teleop_period_s=teleop_period_s,
+                    max_joint_step_rad=max_joint_step_rad,
+                    viewer_publish=viewer_publish,
+                    episode_time_s=episode_time_s,
+                    count_human_time=count_human_time,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # Flush before anything else: a motor fault mid-rollout used to
+                # unwind past here and take the whole trajectory with it, since
+                # only KeyboardInterrupt was caught below. Thousands of recorded
+                # steps were lost that way once already.
+                saver.flush()
+                saver.write_err(reason=repr(exc), step=saver.num_steps)
+                logger.exception("Rollout %d failed: %s", rollout_idx + 1, exc)
+                # Say which it was: a partial trajectory is worth keeping, an
+                # empty one only has err.md and should not read as "saved".
+                if saver.num_steps:
+                    print(f"  -> rollout FAILED after {saver.num_steps} steps; "
+                          "partial data saved")
+                else:
+                    print("  -> rollout FAILED before any step was recorded; "
+                          "only err.md written")
+                print(f"     {rollout_dir}")
+                if is_hardware_fault(exc):
+                    print(
+                        "\n  This looks like a robot/CAN fault, so the session stops here"
+                        " rather than\n  starting another rollout into a broken bus."
+                        " Check the arms with:\n"
+                        "      examples/yam/.venv/bin/python examples/yam/run/arm_health.py"
+                    )
+                    break
+                saver, outcome = None, None
+                continue
 
+            wall_s = time.perf_counter() - rollout_t0
+            counts = saver.source_counts
             saver.flush()
+            n_pol, n_hum = counts.get("policy", 0), counts.get("human", 0)
+            pct = n_hum / (n_pol + n_hum) * 100 if (n_pol + n_hum) else 0.0
+            print(
+                f"  ended: {outcome.end_reason}  |  {n_pol} policy + {n_hum} human steps "
+                f"({pct:.0f}% corrected) in {format_duration(wall_s)}"
+            )
             label = resolve_label(outcome)
             if label is not None:
                 new_path = move_rollout(rollout_dir, label, base_save_dir)
@@ -691,6 +802,9 @@ def run_session_vr(
                 logger.exception("Failed to flush incomplete rollout: %s", exc)
     finally:
         live_view.close()
+        # Park first, convert second. Conversion is minutes of ffmpeg; the arms
+        # should not be holding the last policy pose for all of it.
+        _park_now()
         _convert_if_any(labeled_rollouts, base_save_dir, session_timestamp, left_cfg)
 
 
@@ -700,47 +814,25 @@ def _convert_if_any(
     session_timestamp: str,
     left_cfg: Dict[str, Any],
 ) -> None:
-    """Best-effort LeRobot conversion of this session's labeled rollouts."""
+    """Best-effort LeRobot conversion of this session's labeled rollouts.
+
+    Runs out of process in examples/yam/.venv-lerobot — see
+    convert_session_subprocess for why it cannot happen in this interpreter.
+    """
     if not labeled_rollouts:
         print("\n[session] No labeled rollouts this session — nothing to convert.")
         return
 
-    lerobot_cfg = left_cfg.get("lerobot", {}) or {}
     output_dir = base_save_dir / "eval_lerobot_v30" / session_timestamp
-    print(
-        f"\n[session] Converting {len(labeled_rollouts)} labeled rollouts "
-        f"to LeRobot v3.0 at {output_dir} ..."
+    result = convert_session_subprocess(
+        session_rollout_dirs=labeled_rollouts,
+        output_dir=output_dir,
+        # The converter reads fps/vcodec/action_mode from the same config the
+        # session ran with, so its defaults can't drift from this launcher's.
+        config_path=Path(left_cfg["_config_path"]) if left_cfg.get("_config_path") else None,
     )
-    try:
-        convert_session_to_lerobot(
-            session_rollout_dirs=labeled_rollouts,
-            output_dir=output_dir,
-            fps=int(lerobot_cfg.get("fps", left_cfg.get("hz", 30))),
-            robot_type=str(lerobot_cfg.get("robot_type", "molmoact_dual_arm")),
-            repo_id=str(lerobot_cfg.get("hf_repo_id", "local/eval_session")),
-            action_mode=str(lerobot_cfg.get("action_mode", "next_joint_fields")),
-            vcodec=str(lerobot_cfg.get("vcodec", "libsvtav1")),
-            sanitize_online_viz_meta=bool(lerobot_cfg.get("sanitize_online_viz_meta", True)),
-            image_writer_processes=int(lerobot_cfg.get("image_writer_processes", 0)),
-            image_writer_threads=int(lerobot_cfg.get("image_writer_threads", 0)),
-            parallel_encoding=bool(lerobot_cfg.get("parallel_encoding", True)),
-        )
-    except ImportError as exc:
-        # lerobot is an optional git-only install used only for this conversion
-        # (see requirements.txt). Report one clear line instead of a traceback
-        # that reads as though the rollout itself failed: the raw rollouts are
-        # already flushed to disk and are complete on their own.
-        # NB: do not pre-check with find_spec("lerobot") — the repo has a bare
-        # lerobot/ submodule directory, so that resolves to a namespace package
-        # and reports present even when the real package is absent.
-        print(f"\n[session] Skipping LeRobot conversion: {exc}")
-        print("  The raw rollouts are complete (episode.h5 + per-camera PNGs) at:")
-        for path in labeled_rollouts:
-            print(f"    {path}")
-        print('  To enable it:  examples/yam/.venv/bin/pip install '
-              '"git+https://github.com/allenai/lerobot.git@molmoact2-policy"')
-    except Exception as exc:  # noqa: BLE001 — keep raw rollouts even if conversion fails
-        logger.exception("LeRobot conversion failed: %s", exc)
+    if result is not None:
+        print(f"[session] LeRobot v3.0 dataset: {result}")
 
 
 # ---------------------------------------------------------------------------
@@ -831,10 +923,24 @@ def main() -> None:
     _right_cfg = right_cfg
     _power_off_on_exit = args.power_off_on_exit
 
+    storage = left_cfg["storage"]
+    log_path = start_session_log(
+        Path(storage["base_dir"]) / "data" / storage["task_directory"], tag="hitl"
+    )
+
     viewer_publish = bool(args.viewer_publish or args.sim)
+    print("=" * 72)
     print(f"Robot mode : {'SIM (i2rt MuJoCo — no hardware)' if args.sim else 'HARDWARE'}")
     print(f"Robot      : {env.robot().__class__.__name__}")
     print(f"Control    : {left_cfg.get('hz', 30)} Hz, max_steps={left_cfg.get('max_steps', 1000)}")
+    budget = (
+        f"{args.episode_time_s:.0f}s policy time each" if args.episode_time_s > 0
+        else "no time limit"
+    )
+    print(f"Session    : {args.num_episodes} rollouts, {budget}")
+    if log_path:
+        print(f"Session log: {log_path}")
+    print("=" * 72)
 
     # Rest pose: LEFT_REST_POSE/RIGHT_REST_POSE env vars (same convention as
     # vr-teleop-kit/examples/teleop_bi_yam.py) falling back to each config's
@@ -895,6 +1001,7 @@ def main() -> None:
         print("[view] publishing follower pose — run tools/viewer_client.py to watch.")
     if args.max_joint_step_rad:
         print(f"[safety] policy step clamp: +/-{args.max_joint_step_rad} rad per joint per step")
+    print()
 
     # run_session_vr issues the first (post-confirmation) move at the start of
     # each rollout, so no separate pre-move here.
@@ -910,6 +1017,7 @@ def main() -> None:
         max_joint_step_rad=args.max_joint_step_rad,
         viewer_publish=viewer_publish,
         episode_time_s=args.episode_time_s,
+        count_human_time=args.count_human_time,
     )
 
     # See launch_molmoact_inference: threading._shutdown() joins i2rt's
