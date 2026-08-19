@@ -27,22 +27,37 @@ robot:
   channel: can1
 
 
-# Home pose = the median state this checkpoint was trained on, the FIRST half
-# of norm_stats.json state_stats.q50 (metadata_by_tag.yam_dual_molmoact2).
-# The halves map straight to left/right now that the CAN channels point at
-# the right arms; an earlier mirrored assignment was compensating for that.
-# All-zeros sits BELOW the 1st percentile of that distribution: joints 2/3
-# have training means of ~1.38/~1.22 rad (q01 ~0.01/~0.02), so homing there
-# started every episode outside the training distribution and the policy
-# commanded almost no motion. Trailing value is the gripper, i2rt
-# convention 0=closed 1=open, held fully open for a reset.
+# Start pose = the pose training demonstrations actually BEGIN from, measured
+# from allenai/20122025-foldclo-05 (10/10 episodes, median of their first
+# frame). Every demo starts at the near-zero rest pose and raises from there.
+#
+# This was previously norm_stats state_stats.q50, on the reading that q50 is
+# "the median state the checkpoint was trained on". That was wrong: q50 is the
+# median over EVERY frame of every episode, i.e. the mid-task working pose with
+# cloth already in hand (left j2/j3 ~1.45/1.28). Starting there handed the
+# policy a state saying "arms raised, mid-fold" while the cameras showed a flat
+# untouched cloth -- a combination that never occurs in training. The policy
+# then ran on proprioception alone and milled aimlessly (path/net travel ratio
+# 32-67, and blacking out all three cameras changed its actions less than
+# run-to-run sampling noise).
+#
+# For reference, training episode starts vs the old value, LEFT arm:
+#     j2 start 0.015 (max 0.017 over 10 eps)   old q50 value 1.452
+#     j3 start 0.052                           old q50 value 1.279
+#
+# An earlier note here claimed all-zeros made the policy "commanded almost no
+# motion". That observation predates the can0/can1 swap fix, so state and
+# actions were mirrored at the time and it should not be trusted.
+#
+# Trailing value is the gripper, i2rt convention 0=closed 1=open, held fully
+# open for a reset (training starts show ~0.99).
 agent:
-  start_joints: [-0.075, 1.452, 1.279, -0.800, 0.116, -0.226, 1.0]
+  start_joints: [0.021, 0.015, 0.049, -0.133, 0.174, 0.234, 1.0]
   # Where the arms are parked on shutdown, before motor torques are
   # zeroed: the YAM mechanical rest pose (all-zero joints, gripper open),
   # which is what vr-teleop-kit ramps to and is safe to de-energize from.
-  # Deliberately NOT start_joints: releasing from the raised training
-  # posture would let the arms sag much further.
+  # Now very close to start_joints, so a between-episode reset is a small
+  # move; it was a large one back when start_joints was the raised q50 pose.
   park_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 hz: 30            # control loop rate
@@ -66,7 +81,11 @@ lerobot:
   robot_type: "molmoact_dual_arm"
   hf_repo_id: "local/yam_eval_session"   # repo_id stamped into the dataset
   action_mode: "next_joint_fields"        # next_joint_fields | next_state | copy_state
-  vcodec: "libsvtav1"                      # needs ffmpeg w/ SVT-AV1; use "libx264" if unavailable
+  # h264, not libsvtav1: this NUC's ffmpeg is built without SVT-AV1, so the
+  # smaller-but-pickier codec fails outright here. Check with
+  #     ffmpeg -encoders | grep libsvtav1
+  # before switching back. h264 is also noticeably faster to encode.
+  vcodec: "h264"
   image_writer_processes: 8
   image_writer_threads: 8
   parallel_encoding: true
@@ -89,7 +108,7 @@ eval:
   # The 4090 GPU box's address is supplied via the MOLMOACT_SERVER env var
   # (set once in run/nuc.env, sourced by the orchestrator). The literal
   # fallback here is only used if that var is unset.
-  molmoact_server: ${oc.env:MOLMOACT_SERVER,192.168.0.172:8202}
+  molmoact_server: ${oc.env:MOLMOACT_SERVER,192.168.0.124:8202}
 
   # Used when mode == local. Needs transformers (+ huggingface_hub, PIL,
   # accelerate, safetensors). bf16 needs ~10-14 GB VRAM; fp32 ~26 GB.

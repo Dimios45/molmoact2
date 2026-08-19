@@ -9,22 +9,37 @@ robot:
   channel: can0
 
 
-# Home pose = the median state this checkpoint was trained on, the SECOND half
-# of norm_stats.json state_stats.q50 (metadata_by_tag.yam_dual_molmoact2).
-# The halves map straight to left/right now that the CAN channels point at
-# the right arms; an earlier mirrored assignment was compensating for that.
-# All-zeros sits BELOW the 1st percentile of that distribution: joints 2/3
-# have training means of ~1.38/~1.22 rad (q01 ~0.01/~0.02), so homing there
-# started every episode outside the training distribution and the policy
-# commanded almost no motion. Trailing value is the gripper, i2rt
-# convention 0=closed 1=open, held fully open for a reset.
+# Start pose = the pose training demonstrations actually BEGIN from, measured
+# from allenai/20122025-foldclo-05 (10/10 episodes, median of their first
+# frame). Every demo starts at the near-zero rest pose and raises from there.
+#
+# This was previously norm_stats state_stats.q50, on the reading that q50 is
+# "the median state the checkpoint was trained on". That was wrong: q50 is the
+# median over EVERY frame of every episode, i.e. the mid-task working pose with
+# cloth already in hand (left j2/j3 ~1.45/1.28). Starting there handed the
+# policy a state saying "arms raised, mid-fold" while the cameras showed a flat
+# untouched cloth -- a combination that never occurs in training. The policy
+# then ran on proprioception alone and milled aimlessly (path/net travel ratio
+# 32-67, and blacking out all three cameras changed its actions less than
+# run-to-run sampling noise).
+#
+# For reference, training episode starts vs the old value, RIGHT arm:
+#     j2 start 0.016 (max 0.058 over 10 eps)   old q50 value 1.546
+#     j3 start 0.130                           old q50 value 1.247
+#
+# An earlier note here claimed all-zeros made the policy "commanded almost no
+# motion". That observation predates the can0/can1 swap fix, so state and
+# actions were mirrored at the time and it should not be trusted.
+#
+# Trailing value is the gripper, i2rt convention 0=closed 1=open, held fully
+# open for a reset (training starts show ~0.99).
 agent:
-  start_joints: [0.081, 1.546, 1.247, -0.683, -0.133, 0.193, 1.0]
+  start_joints: [0.015, 0.016, 0.130, -0.418, -0.029, -0.023, 1.0]
   # Where the arms are parked on shutdown, before motor torques are
   # zeroed: the YAM mechanical rest pose (all-zero joints, gripper open),
   # which is what vr-teleop-kit ramps to and is safe to de-energize from.
-  # Deliberately NOT start_joints: releasing from the raised training
-  # posture would let the arms sag much further.
+  # Now very close to start_joints, so a between-episode reset is a small
+  # move; it was a large one back when start_joints was the raised q50 pose.
   park_joints: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
 
 hz: 30
